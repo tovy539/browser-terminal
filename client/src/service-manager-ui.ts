@@ -1,5 +1,6 @@
 import { ICONS } from './icons';
 import { bindBackdropDismiss } from './modal-backdrop';
+import { confirmAction } from './confirm-dialog';
 import {
   smApi,
   type Service,
@@ -611,7 +612,15 @@ export class ServiceManagerUi {
   }
 
   private async run(name: string, action: 'start' | 'stop' | 'restart' | 'delete'): Promise<void> {
-    if (action === 'delete' && !confirm(`确定删除服务「${name}」？`)) return;
+    if (action === 'delete') {
+      const ok = await confirmAction({
+        title: `删除服务「${name}」`,
+        message: '删除会先停止该服务的进程，再从服务列表中移除。',
+        confirmText: '删除',
+        danger: true,
+      });
+      if (!ok) return;
+    }
     this.busy = name;
     await this.refresh(true);
     try {

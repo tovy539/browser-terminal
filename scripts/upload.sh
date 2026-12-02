@@ -1,37 +1,46 @@
-#!/usr/bin/env bash
-# upload —— 把浏览器里的文件拖进终端窗口，上传到当前目录
+#!/bin/sh
+# bt_upload —— 把浏览器里的文件拖进终端窗口，上传到当前目录
 #
 # 用法：
-#   upload          # 执行后把文件拖进终端窗口（可多次拖入），Ctrl+C 结束
+#   bt_upload       # 执行后把文件拖进终端窗口（可多次拖入），Ctrl+C 结束
 #
 # 原理：向终端打印 OSC 1339 请求，浏览器端进入"接收拖拽"状态（不弹系统文件框），
 # 拖入的文件逐个 POST 到 /api/ul/<id>/file；服务端按窗口类型落盘（本机直接写，
 # SSH 窗口用 ssh 的 `cat > 文件` 流过去）。上传进度写回本进程 stdin，
 # 所以终端里有实时进度；Ctrl+C 结束。
+#
+# 只用 POSIX sh 语法（无 bash 数组 / 无 ${x//} / 无 read -s），
+# dash、busybox ash 等最基础的 shell 也能跑。
 set -u
+
+# 进度行以 CRLF 结束（Windows 控制台行输入只认 CR），去掉尾部 CR
+cr=$(printf '\r')
+
+# 老 shell 的 read 不支持 -t（超时）；探测一下，支持才用超时读，否则退化成阻塞读
+have_read_t=0
+if read -t 0 _probe < /dev/null 2>/dev/null; then
+  have_read_t=1
+fi
 
 if [ "$#" -gt 0 ]; then
   case "$1" in
     -h|--help)
-      echo "用法: upload     （无参数；执行后把文件拖进终端窗口，可多次拖入，Ctrl+C 结束）" >&2
+      echo "用法: bt_upload  （无参数；执行后把文件拖进终端窗口，可多次拖入，Ctrl+C 结束）" >&2
       exit 0
       ;;
   esac
-  echo "upload: 不需要参数。执行 upload 后把文件拖进终端窗口即可。" >&2
+  echo "bt_upload: 不需要参数。执行 bt_upload 后把文件拖进终端窗口即可。" >&2
   exit 1
 fi
 
 if [ -z "${BT_PANE_ID:-}" ]; then
-  echo "upload: 当前窗口没有凭据。" >&2
-  echo "        upload 需要在浏览器终端窗口里运行（本机或 SSH 窗口都支持）。" >&2
+  echo "bt_upload: 当前窗口没有凭据。" >&2
+  echo "        bt_upload 需要在浏览器终端窗口里运行（本机、SSH 或信标窗口都支持）。" >&2
   exit 1
 fi
 
 json_escape() {
-  local s=$1
-  s=${s//\\/\\\\}
-  s=${s//\"/\\\"}
-  printf '%s' "$s"
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\\"/g'
 }
 
 human() {
@@ -61,7 +70,7 @@ json=$(printf '{"reqId":"%s","action":"upload","cwd":"%s","dropOnly":true}' \
   "$req_id" "$(json_escape "$(pwd)")")
 payload=$(printf '%s' "$json" | base64 2>/dev/null | tr -d '\r\n')
 if [ -z "$payload" ]; then
-  echo "upload: 系统缺少 base64，无法发起上传" >&2
+  echo "bt_upload: 系统缺少 base64，无法发起上传" >&2
   exit 1
 fi
 
@@ -74,7 +83,7 @@ fi
 printf '\033]1339;%s\007' "$payload"
 
 started=$(date +%s 2>/dev/null || echo 0)
-printf 'upload: 把文件拖进终端窗口即可上传到 %s（可多次拖入，Ctrl+C 结束）\n' "$(pwd)"
+printf 'bt_upload: 把文件拖进终端窗口即可上传到 %s（可多次拖入，Ctrl+C 结束）\n' "$(pwd)"
 printf '\r\033[K等待拖入文件…'
 
 total_files=0
@@ -86,9 +95,13 @@ while :; do
   if [ "$cancelled" = "1" ]; then
     break
   fi
-  if ! IFS= read -r -s -t 2 line; then
-    continue
+  if [ "$have_read_t" = 1 ]; then
+    IFS= read -r -t 2 line || continue
+  else
+    # 没有超时读的老 shell：阻塞等浏览器写回的下一行（进度/结果都是浏览器主动推送的）
+    IFS= read -r line
   fi
+  line=${line%"$cr"}
   case "$line" in
     "$req_id|"*) ;;
     *) continue ;;
@@ -128,7 +141,7 @@ while :; do
       last_bytes=0
       ;;
     error)
-      printf '\r\033[K\033[31mupload: %s\033[0m\n' "${msg:-上传失败}"
+      printf '\r\033[K\033[31mbt_upload: %s\033[0m\n' "${msg:-上传失败}"
       printf '\r\033[K等待拖入文件…'
       last_shown=""
       ;;
@@ -136,7 +149,9 @@ while :; do
 done
 
 # 排空管道，避免残留进度行被 shell 当命令执行
-while IFS= read -r -t 0.2 _ 2>/dev/null; do :; done
+if [ "$have_read_t" = 1 ]; then
+  while IFS= read -r -t 0.2 _ 2>/dev/null; do :; done
+fi
 printf '\r\033[K'
-printf '\033[33mupload: 结束\033[0m  本次共上传 %s 个文件，%s\n' "$total_files" "$(human "$total_bytes")"
+printf '\033[33mbt_upload: 结束\033[0m  本次共上传 %s 个文件，%s\n' "$total_files" "$(human "$total_bytes")"
 exit 0

@@ -87,6 +87,60 @@ function mixBlack(hex: string, blackRatio: number): string {
   return mixColors(hex, '#000000', blackRatio);
 }
 
+function channelLuminance(v: number): number {
+  const c = v / 255;
+  return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+/** WCAG 相对亮度 */
+function relativeLuminance(hex: string): number {
+  const c = parseHex(hex);
+  if (!c) return 0;
+  return 0.2126 * channelLuminance(c.r) + 0.7152 * channelLuminance(c.g) + 0.0722 * channelLuminance(c.b);
+}
+
+/** WCAG 对比度（1~21） */
+function contrastRatio(a: string, b: string): number {
+  const la = relativeLuminance(a);
+  const lb = relativeLuminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+/**
+ * 把文字色尽量往背景色靠（保持主次层级），但保证它对每个实际出现过的底色
+ * 都还有 target 以上的对比度。以前固定混 52%/65% 会在偏亮的卡片底色上掉到
+ * 1.7:1，说明文字几乎看不见。
+ */
+function dimWhileReadable(text: string, bg: string, surfaces: string[], target: number): string {
+  const ok = (c: string) => surfaces.every((s) => contrastRatio(c, s) >= target);
+  if (!ok(text)) return text;
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < 18; i++) {
+    const mid = (lo + hi) / 2;
+    if (ok(mixColors(text, bg, mid))) lo = mid;
+    else hi = mid;
+  }
+  return mixColors(text, bg, lo);
+}
+
+/**
+ * 主按钮填充色：白字要在上面看得清，就先按需要压暗 accent。
+ * （默认配色的 accent 是中性灰，白字只有 3.4:1）
+ */
+function accentFillForWhiteText(accent: string): string {
+  const target = 4.6;
+  if (contrastRatio('#ffffff', accent) >= target) return accent;
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < 16; i++) {
+    const mid = (lo + hi) / 2;
+    if (contrastRatio('#ffffff', mixBlack(accent, mid)) >= target) hi = mid;
+    else lo = mid;
+  }
+  return mixBlack(accent, hi);
+}
+
 function setAccentVars(root: HTMLElement, accent: string): void {
   const rgb = parseHex(accent);
   if (!rgb) return;
@@ -100,6 +154,9 @@ function setAccentVars(root: HTMLElement, accent: string): void {
   root.style.setProperty('--theme-accent-border', `rgba(${r},${g},${b},0.4)`);
   root.style.setProperty('--theme-accent-outline', `rgba(${r},${g},${b},0.53)`);
   root.style.setProperty('--theme-accent-shadow', `rgba(${r},${g},${b},0.33)`);
+  const fill = accentFillForWhiteText(accent);
+  root.style.setProperty('--theme-accent-fill', fill);
+  root.style.setProperty('--theme-accent-fill-hover', mixBlack(fill, 0.12));
 }
 
 /** 写入 document 上的主题 CSS 变量（背景 / UI / 文字） */
@@ -120,8 +177,17 @@ export function applyThemePaletteToDocument(palette: ThemePalette): void {
   root.style.setProperty('--theme-ui-border', mixWhite(ui, 0.2));
   root.style.setProperty('--theme-ui-border-subtle', mixBlack(ui, 0.1));
   root.style.setProperty('--theme-text', text);
-  root.style.setProperty('--theme-text-muted', mixColors(text, bg, 0.52));
-  root.style.setProperty('--theme-text-subtle', mixColors(text, bg, 0.65));
+  // 说明文字会出现在背景、面板、卡片、输入框等多种底色上，按「最不利底色」兜底对比度
+  const surfaces = [
+    bg,
+    mixColors(bg, '#000000', 0.32),
+    ui,
+    mixColors(ui, bg, 0.38),
+    mixWhite(ui, 0.08),
+    mixBlack(ui, 0.2),
+  ];
+  root.style.setProperty('--theme-text-muted', dimWhileReadable(text, bg, surfaces, 5.2));
+  root.style.setProperty('--theme-text-subtle', dimWhileReadable(text, bg, surfaces, 4.6));
   root.style.setProperty('--theme-text-heading', mixWhite(text, 0.05));
   root.style.setProperty('--theme-text-strong', mixWhite(text, 0.02));
 

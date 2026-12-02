@@ -1,10 +1,63 @@
 import crypto from 'crypto';
 import fs from 'fs';
-import { audioEnvFor, createSessionSink, destroySessionSink } from './browser-audio.js';
+import { audioAvailability, audioEnvFor, createSessionSink, destroySessionSink } from './browser-audio.js';
 import os from 'os';
 import path from 'path';
 import { spawn } from 'child_process';
 import WebSocket from 'ws';
+
+/** 杀掉 Chrome 整个进程组：只 kill 主进程会留下 zygote/renderer/gpu 等子进程 */
+function killChromeTree(pid: number, fallback?: { kill(sig?: string | number): boolean }): void {
+  if (!pid) return;
+  try {
+    process.kill(-pid, 'SIGKILL');
+    return;
+  } catch {
+    /* 不是进程组组长（旧版本启动的），退回只杀主进程 */
+  }
+  try {
+    fallback?.kill('SIGKILL');
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 启动时清扫上次异常退出留下的无头浏览器进程（按 profile 目录 + headless 特征识别） */
+function sweepStaleBrowsers(): void {
+  if (process.platform !== 'linux') return;
+  let entries: string[];
+  try {
+    entries = fs.readdirSync('/proc');
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (pid === process.pid) continue;
+    let cmd: string;
+    try {
+      cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'latin1');
+    } catch {
+      continue;
+    }
+    if (!cmd.includes('--headless') || !cmd.includes(`--user-data-dir=${os.tmpdir()}/bt-browser-`)) continue;
+    killChromeTree(pid);
+  }
+  // 已经没人用的 profile 目录也一并删掉（服务被 kill 时来不及清，会一直占着几百 MB）
+  try {
+    for (const name of fs.readdirSync(os.tmpdir())) {
+      if (!name.startsWith('bt-browser-')) continue;
+      fs.rmSync(path.join(os.tmpdir(), name), { recursive: true, force: true });
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+// 服务重启不会自动带走旧的浏览器进程，启动时先清一遍。
+// 必须同步执行：放在 setTimeout 里会晚于本进程刚创建的会话，把新浏览器误杀
+sweepStaleBrowsers();
 
 /**
  * 服务端无头浏览器：Chromium + CDP。
@@ -180,6 +233,50 @@ interface BrowserTab {
   url: string;
 }
 
+/**
+ * 无头环境没有 GPU，WebGL 的 debug renderer 会暴露 "SwiftShader"（很典型的机器人特征）。
+ * 只改这两个查询的返回值，真正的 WebGL 功能不受影响。
+ */
+const WEBGL_SPOOF_SOURCE = `(() => {
+  try {
+    const patch = (proto) => {
+      if (!proto || !proto.getParameter) return;
+      const orig = proto.getParameter;
+      proto.getParameter = function (p) {
+        if (p === 0x9245) return 'Intel Inc.';
+        if (p === 0x9246) return 'Intel(R) UHD Graphics 630';
+        return orig.call(this, p);
+      };
+    };
+    patch(window.WebGLRenderingContext && WebGLRenderingContext.prototype);
+    patch(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype);
+  } catch (e) {}
+})();`;
+
+/**
+ * setUserAgentOverride 的 userAgentMetadata：只给 UA 字符串、不给 metadata 的话，
+ * navigator.userAgentData.brands 会被清成空数组，是明显的机器人特征。
+ */
+function uaMetadata(major: string): Record<string, unknown> {
+  return {
+    brands: [
+      { brand: 'Not_A_Brand', version: '24' },
+      { brand: 'Chromium', version: major },
+      { brand: 'Google Chrome', version: major },
+    ],
+    fullVersionList: [
+      { brand: 'Not_A_Brand', version: '24.0.0.0' },
+      { brand: 'Chromium', version: `${major}.0.0.0` },
+      { brand: 'Google Chrome', version: `${major}.0.0.0` },
+    ],
+    platform: 'Linux',
+    platformVersion: '6.1',
+    architecture: 'x86',
+    model: '',
+    mobile: false,
+  };
+}
+
 interface BrowserSession {
   id: string;
   /** 会话里打开的页面（弹窗会变成新标签页） */
@@ -232,6 +329,41 @@ export function setBrowserSessionLimit(limit: number): void {
 
 export function browserSessionCount(): number {
   return sessions.size;
+}
+
+/** 导出某个浏览器会话（无头 Chrome）里的全部 cookie；会话不存在返回 null */
+export async function exportSessionCookies(id: string): Promise<Json[] | null> {
+  const session = sessions.get(id);
+  if (!session) return null;
+  const cdp = session.cdp;
+  // 浏览器级 Storage.getCookies：直接返回默认上下文里的所有 cookie
+  try {
+    const res = await cdp.send('Storage.getCookies');
+    const cookies = (res as Json).cookies;
+    if (Array.isArray(cookies)) return cookies as Json[];
+  } catch {
+    // 老版本 Chrome 不支持浏览器级 Storage 命令，走下面的兜底
+  }
+  // 兜底：临时开一个空白页目标，用页面级 Network.getAllCookies
+  let targetId = '';
+  try {
+    const created = await cdp.send('Target.createTarget', { url: 'about:blank' });
+    targetId = String((created as Json).targetId ?? '');
+    if (!targetId) return [];
+    const attached = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    const sid = String((attached as Json).sessionId ?? '');
+    if (!sid) return [];
+    await cdp.send('Network.enable', {}, sid);
+    const res = await cdp.send('Network.getAllCookies', {}, sid);
+    const cookies = (res as Json).cookies;
+    return Array.isArray(cookies) ? (cookies as Json[]) : [];
+  } finally {
+    if (targetId) {
+      cdp.send('Target.closeTarget', { targetId }).catch(() => {
+        /* ignore */
+      });
+    }
+  }
 }
 
 function emit(session: BrowserSession, payload: Json): void {
@@ -308,6 +440,7 @@ export async function startBrowserSession(
     bin,
     [
       '--headless=new',
+      '--disable-blink-features=AutomationControlled',
       '--no-sandbox',
       '--disable-dev-shm-usage',
       '--disable-gpu',
@@ -327,7 +460,8 @@ export async function startBrowserSession(
       `--user-data-dir=${userDataDir}`,
       'about:blank',
     ],
-    { stdio: ['ignore', 'pipe', 'pipe'], env: chromeEnv },
+    // detached：让 Chrome 成为进程组长，关闭时才能整组杀掉（否则子进程会留下来）
+    { stdio: ['ignore', 'pipe', 'pipe'], env: chromeEnv, detached: true },
   );
 
   const devtoolsUrl = await new Promise<string>((resolve, reject) => {
@@ -343,6 +477,12 @@ export async function startBrowserSession(
     };
     proc.stderr.on('data', onData);
     proc.stdout.on('data', onData);
+    // 必须监听 error：spawn 失败（二进制缺失/无权限/环境异常）会异步 emit('error')，
+    // 没有监听器会被当作未捕获异常直接终止整个服务进程。
+    proc.on('error', (err: Error) => {
+      clearTimeout(timer);
+      reject(err);
+    });
     proc.once('exit', (code) => {
       clearTimeout(timer);
       reject(new Error(`Chromium 退出，code=${code}`));
@@ -588,7 +728,7 @@ export async function startBrowserSession(
       session.mobileUa = `Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version2} Mobile Safari/537.36`;
       await cdp.send(
         'Emulation.setUserAgentOverride',
-        { userAgent: ua, acceptLanguage: 'zh-CN,zh;q=0.9,en;q=0.8' },
+        { userAgent: ua, acceptLanguage: 'zh-CN,zh;q=0.9,en;q=0.8', userAgentMetadata: uaMetadata(version2) },
         session.pageSession,
       );
     }
@@ -618,6 +758,19 @@ export async function startBrowserSession(
   touch(session);
   await refreshHistory(session);
   sendState(session);
+  // 音频依赖（pulseaudio/ffmpeg）缺失时浏览器照常可用，只是没有声音，
+  // 这里主动通知前端弹窗提示安装方法。
+  const audio = audioAvailability();
+  if (!audio.ok) {
+    emit(session, {
+      type: 'browser_error',
+      id,
+      code: 'no-pulseaudio',
+      message: audio.message,
+      installCommand: audio.installCommand,
+      searched: audio.searched,
+    });
+  }
   return { id, width: w, height: h };
 }
 
@@ -628,6 +781,10 @@ async function applyViewport(
 ): Promise<void> {
   const { cdp } = session;
   try {
+    // 页面级反自动化特征处理：WebGL 渲染器名称
+    await cdp
+      .send('Page.addScriptToEvaluateOnNewDocument', { source: WEBGL_SPOOF_SOURCE }, pageSession)
+      .catch(() => undefined);
     await cdp.send(
       'Emulation.setDeviceMetricsOverride',
       {
@@ -635,6 +792,10 @@ async function applyViewport(
         height: session.height,
         deviceScaleFactor: session.mobile ? 2 : 1,
         mobile: session.mobile,
+        // 无头浏览器默认 screen 是 800×600，而视口可能是 1280×800：
+        // 「窗口比屏幕还大」是明显的机器人特征，验证码会查这个
+        screenWidth: Math.max(2560, session.width),
+        screenHeight: Math.max(1600, session.height),
       },
       pageSession,
     );
@@ -646,11 +807,12 @@ async function applyViewport(
       )
       .catch(() => undefined);
     const ua = session.mobile ? session.mobileUa : session.desktopUa;
+    const ver = /Chrome\/(\d+)/.exec(ua)?.[1] ?? '131';
     if (ua) {
       await cdp
         .send(
           'Emulation.setUserAgentOverride',
-          { userAgent: ua, acceptLanguage: 'zh-CN,zh;q=0.9,en;q=0.8' },
+          { userAgent: ua, acceptLanguage: 'zh-CN,zh;q=0.9,en;q=0.8', userAgentMetadata: uaMetadata(ver) },
           pageSession,
         )
         .catch(() => undefined);
@@ -866,16 +1028,37 @@ export async function browserInput(id: string, msg: Json): Promise<void> {
         };
 
         if (type === 'moved' && buttons === 1 && session.lastMouse) {
-          // 拖动中：把这一跳拆成若干小步并平滑发出，轨迹更像真人（滑块验证码会看轨迹）
+          // 拖动中：把这一跳拆成若干小步，按"人"的方式发出去。
+          // 滑块验证码会分析轨迹：纯直线、匀速、点太少都会被判成机器人
           const from = session.lastMouse;
           const dx = x - from.x;
           const dy = y - from.y;
           const dist = Math.hypot(dx, dy);
-          const steps = Math.min(8, Math.max(1, Math.round(dist / 6)));
+          const steps = Math.min(8, Math.max(3, Math.round(dist / 7)));
           for (let i = 1; i <= steps; i += 1) {
             const t = i / steps;
-            await dispatch('mouseMoved', Math.round(from.x + dx * t), Math.round(from.y + dy * t), 1);
-            if (steps > 1) await new Promise((resolve) => setTimeout(resolve, 4));
+            // 先快后慢（接近目标时减速），而不是匀速
+            const ease = t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t);
+            const slow = 1 - t; // 越接近终点抖动越小，保证终点位置准确
+            const wobbleY = Math.sin(t * Math.PI * 2.5) * 1.6 * slow + (Math.random() - 0.5) * 0.8 * slow;
+            const wobbleX = Math.sin(t * Math.PI * 2) * 0.5 * slow;
+            // 不 await：Cdp.send 写出去就保序，等回包只会白白拖慢拖动手感
+            dispatch(
+              'mouseMoved',
+              Math.round(from.x + dx * ease + wobbleX),
+              Math.round(from.y + dy * ease + wobbleY),
+              1,
+            ).catch(() => undefined);
+            // 步间隔也带随机：匀速时间戳同样是机器特征
+            await new Promise((resolve) => setTimeout(resolve, 3 + Math.random() * 4));
+          }
+          // 收尾：先轻微越过目标再回正，模拟真人的"手抖修正"
+          if (dist > 60) {
+            const dir = Math.sign(dx) || 1;
+            dispatch('mouseMoved', x + dir * 2, y + Math.round((Math.random() - 0.5) * 2), 1).catch(() => undefined);
+            await new Promise((resolve) => setTimeout(resolve, 8 + Math.random() * 6));
+            dispatch('mouseMoved', x, y, 1).catch(() => undefined);
+            await new Promise((resolve) => setTimeout(resolve, 6 + Math.random() * 4));
           }
         } else {
           const cdpType =
@@ -1005,11 +1188,7 @@ export async function closeBrowserSession(id: string, reason = '已关闭'): Pro
   sessions.delete(id);
   if (session.idleTimer) clearTimeout(session.idleTimer);
   emit(session, { type: 'browser_closed', id, reason });
-  try {
-    if (!session.proc.killed) session.proc.kill('SIGKILL');
-  } catch {
-    /* ignore */
-  }
+  killChromeTree(session.proc.pid ?? 0, session.proc);
   session.cdp.close();
   fs.rm(session.userDataDir, { recursive: true, force: true }, () => {
     /* ignore */

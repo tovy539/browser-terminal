@@ -41,6 +41,9 @@ export class TerminalPane {
   private rightClickSelectionText: string | null = null;
   /** 正在进行的上传：id → 取消函数（Ctrl+C 时服务端会通知） */
   private uploads = new Map<string, () => void>();
+  /** 正在进行的下载/上传：此时按 Ctrl+C 由客户端自己取消，不要把 ^C 打进控制台 */
+  private activeDownload: { reqId: string; id: string } | null = null;
+  private activeUpload: { reqId: string; uploadId: string } | null = null;
   /** 会话已结束（显示"[进程已结束]"），此时按 Enter 重新连接 */
   private exited = false;
   /** 跟随最新输出；用户向上滚动后为 false */
@@ -58,6 +61,10 @@ export class TerminalPane {
   private stickBottomRaf = 0;
   private pendingOutput = '';
   private outputFlushRaf = 0;
+  private outputFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  /** xterm write 回调的自愈：万一不回来（后台标签渲染暂停），3 秒后强制继续 */
+  private writeBusySince = 0;
+  private writeWatchdog: ReturnType<typeof setInterval> | null = null;
   /** 待写入 xterm 的分片队列，保证写入顺序 */
   private writeQueue: Array<{ data: string; done?: () => void }> = [];
   private writeBusy = false;
@@ -117,6 +124,11 @@ export class TerminalPane {
       void this.handleDownloadRequest(payload);
       return true;
     });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') return;
+      this.flushTerminalOutput();
+      this.term.scrollToBottom();
+    });
     this.term.attachCustomKeyEventHandler((ev) => {
       if (ev.type !== 'keydown') return true;
       if (this.exited && (ev.key === 'Enter' || ev.key === 'Return')) {
@@ -146,9 +158,15 @@ export class TerminalPane {
     });
 
     this.term.onData((data) => {
-      if (this.sessionId) {
-        terminalSocket.input(this.sessionId, data);
+      if (!this.sessionId) return;
+      // 下载/上传进行中的 Ctrl+C：客户端取消并给窗口写 cancelled 行。
+      // 不能把 0x03 打进控制台——Windows 上它会变成 CTRL_C_EVENT，
+      // 时机不对时既取消不了下载，还会让 cmd 把残留进度行当命令执行。
+      if (data.includes('\x03') && (this.activeDownload || this.activeUpload)) {
+        this.cancelActiveTransfer();
+        return;
       }
+      terminalSocket.input(this.sessionId, data);
     });
 
     this.resizeObserver = new ResizeObserver(() => {
@@ -253,6 +271,8 @@ export class TerminalPane {
           }),
         );
         if (msg.reqId && msg.id) {
+          // 记下来：下载进行中按 Ctrl+C 由客户端取消（不要把 ^C 打进控制台）
+          this.activeDownload = { reqId: msg.reqId, id: msg.id };
           void this.followDownloadProgress(msg.reqId, msg.id, msg.sessionId);
         }
         return;
@@ -277,7 +297,8 @@ export class TerminalPane {
     const upload: { cancelled: boolean; xhr: XMLHttpRequest | null } = { cancelled: false, xhr: null };
     const write = (state: string, bytes: number, total: number | null, message?: string): void => {
       if (upload.cancelled) return;
-      terminalSocket.input(sessionId, `${reqId}|${state}|${bytes}|${total ?? ''}|${message ?? ''}\n`);
+      // 用 CRLF：Windows 控制台的行输入只认 CR 作为一行结束，只写 LF 时子进程永远读不到这一行
+      terminalSocket.input(sessionId, `${reqId}|${state}|${bytes}|${total ?? ''}|${message ?? ''}\r\n`);
     };
 
     const hint = document.createElement('div');
@@ -293,6 +314,7 @@ export class TerminalPane {
     const cleanup = (): void => {
       if (finished) return;
       finished = true;
+      if (this.activeUpload?.uploadId === uploadId) this.activeUpload = null;
       document.removeEventListener('dragover', onDragOver);
       document.removeEventListener('dragleave', onDragLeave);
       document.removeEventListener('drop', onDrop);
@@ -395,6 +417,7 @@ export class TerminalPane {
     document.addEventListener('drop', onDrop);
 
     // Ctrl+C（服务端会推 upload_cancel）：结束本次上传状态
+    this.activeUpload = { reqId, uploadId };
     this.uploads.set(uploadId, () => {
       upload.cancelled = true;
       try {
@@ -404,6 +427,29 @@ export class TerminalPane {
       }
       cleanup();
     });
+  }
+
+  /** 取消当前下载/上传：给窗口写 cancelled 行，并通知服务端 */
+  private cancelActiveTransfer(): void {
+    const dl = this.activeDownload;
+    const ul = this.activeUpload;
+    this.activeDownload = null;
+    this.activeUpload = null;
+    const send = (reqId: string): void => {
+      const line = `${reqId}|cancelled|0||\r\n`;
+      terminalSocket.input(this.sessionId ?? '', line);
+    };
+    if (dl) {
+      send(dl.reqId);
+      void fetch(new URL(`api/dl/${encodeURIComponent(dl.id)}/cancel`, document.baseURI), {
+        method: 'POST',
+        credentials: 'include',
+      }).catch(() => {});
+    }
+    if (ul) {
+      send(ul.reqId);
+      this.uploads.get(ul.uploadId)?.();
+    }
   }
 
   /** 处理 terminal 里的 download 命令（OSC 1339，payload 是 base64 的 JSON） */
@@ -458,6 +504,7 @@ export class TerminalPane {
       // 把进度回写到该窗口的 stdin：终端里的 download 命令会读取并渲染进度，
       // 等它看到 done/error 才退出（所以提示符不会提前出现）
       if (reqId && body.id && this.sessionId) {
+        this.activeDownload = { reqId, id: body.id };
         void this.followDownloadProgress(reqId, body.id, this.sessionId);
       }
     } catch (e) {
@@ -473,15 +520,22 @@ export class TerminalPane {
   ): Promise<void> {
     const url = new URL(`api/dl/${encodeURIComponent(id)}/status`, document.baseURI).toString();
     const write = (state: string, bytes: number, total: number | null, message?: string): void => {
-      const line = `${reqId}|${state}|${bytes}|${total ?? ''}|${message ?? ''}\n`;
+      // 用 CRLF：Windows 控制台的行输入只认 CR 作为一行结束，只写 LF 时子进程永远读不到这一行
+      const line = `${reqId}|${state}|${bytes}|${total ?? ''}|${message ?? ''}\r\n`;
       terminalSocket.input(sessionId, line);
     };
     const started = Date.now();
+    const clearActive = (): void => {
+      if (this.activeDownload?.id === id) this.activeDownload = null;
+    };
     for (;;) {
       let status: { state?: string; bytes?: number; total?: number | null; error?: string } = {};
       try {
         const res = await fetch(url, { credentials: 'include', cache: 'no-store' });
-        if (res.status === 404) return; // 会话已结束/被取消
+        if (res.status === 404) {
+          clearActive(); // 会话已结束/被取消
+          return;
+        }
         status = (await res.json().catch(() => ({}))) as typeof status;
       } catch {
         /* 网络抖动：继续重试 */
@@ -489,15 +543,18 @@ export class TerminalPane {
       const bytes = typeof status.bytes === 'number' ? status.bytes : 0;
       const total = typeof status.total === 'number' ? status.total : null;
       if (status.state === 'done') {
+        clearActive();
         write('done', bytes, total);
         return;
       }
       if (status.state === 'error') {
+        clearActive();
         write('error', bytes, total, status.error ?? '下载失败');
         return;
       }
       // 用户 Ctrl+C 取消（或会话已失效）：不要再往 stdin 写，避免污染 shell 提示符
       if (status.state === 'cancelled' || status.state === 'gone') {
+        clearActive();
         return;
       }
       write('progress', bytes, total);
@@ -533,6 +590,20 @@ export class TerminalPane {
         connection,
       );
     });
+  }
+
+  /** WebSocket 重连后重新 attach：服务端重启过，旧 sessionId 已经失效 */
+  reattachAfterReconnect(): void {
+    if (this.disposed) return;
+    this.sessionId = null;
+    this.scrollbackApplied = false;
+    this.scrollbackPending = null;
+    // 先清屏并清掉回滚缓冲区：重连后服务端会把 scrollback 再发一遍，
+    // 不清掉旧内容就会出现两份重复
+    this.pendingOutput = '';
+    this.enqueueWrite('\x1b[3J\x1b[2J\x1b[H');
+    this.enqueueWrite('\x1b[2m[连接已恢复，正在重新连接…]\x1b[0m\r\n');
+    void this.attachWhenReady();
   }
 
   afterAttach(): void {
@@ -711,12 +782,22 @@ export class TerminalPane {
       this.outputFlushRaf = 0;
       this.flushTerminalOutput();
     });
+    // 兜底：标签页切到后台时 rAF 会被暂停，用定时器保证输出还能刷出去
+    if (this.outputFlushTimer) clearTimeout(this.outputFlushTimer);
+    this.outputFlushTimer = setTimeout(() => {
+      this.outputFlushTimer = null;
+      this.flushTerminalOutput();
+    }, 250);
   }
 
   private flushTerminalOutput(): void {
     if (this.outputFlushRaf) {
       cancelAnimationFrame(this.outputFlushRaf);
       this.outputFlushRaf = 0;
+    }
+    if (this.outputFlushTimer) {
+      clearTimeout(this.outputFlushTimer);
+      this.outputFlushTimer = null;
     }
     const chunk = this.pendingOutput;
     if (!chunk) return;
@@ -753,12 +834,21 @@ export class TerminalPane {
     const item = this.writeQueue.shift();
     if (!item) return;
     this.writeBusy = true;
+    this.writeBusySince = Date.now();
     this.term.write(item.data, () => {
       this.writeBusy = false;
       if (this.disposed) return;
       item.done?.();
       this.pumpWrites();
     });
+    if (!this.writeWatchdog) {
+      this.writeWatchdog = setInterval(() => {
+        if (!this.writeBusy) return;
+        if (Date.now() - this.writeBusySince < 3000) return;
+        this.writeBusy = false;
+        this.pumpWrites();
+      }, 1000);
+    }
   }
 
   /** 高频输出（TUI）时合并到每帧一次，避免 OpenCode 等刷屏卡死 */

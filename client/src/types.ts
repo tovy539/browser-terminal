@@ -2,12 +2,14 @@ export type SplitDirection = 'row' | 'column';
 
 export type PaneConnection =
   | { kind: 'local' }
-  | { kind: 'ssh'; profileId: string };
+  | { kind: 'ssh'; profileId: string }
+  | { kind: 'anchor'; satelliteId: string };
 
 /** WebSocket attach 时传递；sessionPassword 不落盘、不进共享状态 */
 export type TerminalAttachConnection =
   | { kind: 'local' }
-  | { kind: 'ssh'; profileId: string; sessionPassword?: string };
+  | { kind: 'ssh'; profileId: string; sessionPassword?: string }
+  | { kind: 'anchor'; satelliteId: string };
 
 export interface PaneNode {
   type: 'pane';

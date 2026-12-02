@@ -21,6 +21,61 @@ interface AudioSession {
 const sessions = new Map<string, AudioSession>();
 let pulseReady = false;
 let pulseStarting: Promise<boolean> | null = null;
+let pulseDaemon: ChildProcess | null = null;
+
+/**
+ * 服务重启/被 kill 后，之前 detached 起的 pulseaudio 会变成孤儿一直挂着
+ * （--exit-idle-time=-1 永不退出）。启动时先把带 bt_default sink 的旧实例清掉，
+ * 需要时 ensurePulse 会重新拉起。
+ */
+function sweepStalePulse(): void {
+  if (process.platform !== 'linux') return;
+  let entries: string[];
+  try {
+    entries = fs.readdirSync('/proc');
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (pid === process.pid) continue;
+    let cmd: string;
+    let comm: string;
+    try {
+      cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'latin1');
+      comm = fs.readFileSync(`/proc/${pid}/comm`, 'latin1').trim();
+    } catch {
+      continue;
+    }
+    // 必须真的是 pulseaudio 进程：只看 cmdline 会误伤参数里恰好带这些字样的 shell
+    if (comm !== 'pulseaudio') continue;
+    const exe = cmd.slice(0, cmd.indexOf('\0'));
+    if (path.basename(exe) !== 'pulseaudio') continue;
+    if (!cmd.includes('sink_name=bt_default')) continue;
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+sweepStalePulse();
+
+/** 服务退出时把音频守护进程一起带走（它是 detached 起的，不会跟着退） */
+export function stopPulseDaemon(): void {
+  const daemon = pulseDaemon;
+  pulseDaemon = null;
+  pulseReady = false;
+  if (daemon) {
+    try {
+      daemon.kill('SIGTERM');
+    } catch {
+      /* ignore */
+    }
+  }
+}
 
 function pulseEnv(): NodeJS.ProcessEnv {
   return {
@@ -34,12 +89,89 @@ function pactl(args: string[]): string {
   return execFileSync('pactl', args, { env: pulseEnv(), encoding: 'utf8', timeout: 5000 }).trim();
 }
 
-/** 启动 pulseaudio（只起一次），并保证默认 sink 存在 */
+/**
+ * 检测可执行文件是否存在。
+ * 不再 spawn 去试 `--version`：服务器忙的时候 spawnSync 可能超时/EAGAIN，
+ * ffmpeg 的 `--version` 又返回非 0，都会误判成"未安装"。直接按 PATH 找可执行文件最稳。
+ */
+function resolveBin(cmd: string): string | null {
+  const dirs = (process.env.PATH ?? '').split(':').filter(Boolean);
+  dirs.push('/usr/local/bin', '/usr/bin', '/bin', '/usr/local/sbin', '/usr/sbin', '/sbin');
+  for (const dir of dirs) {
+    try {
+      const full = path.join(dir, cmd);
+      const st = fs.statSync(full);
+      if (!st.isFile()) continue;
+      fs.accessSync(full, fs.constants.X_OK);
+      return full;
+    } catch {
+      /* 继续找下一个目录 */
+    }
+  }
+  return null;
+}
+
+function hasBin(cmd: string): boolean {
+  return resolveBin(cmd) !== null;
+}
+
+/** pulseaudio 是否已安装 */
+function hasPulse(): boolean {
+  return hasBin('pulseaudio');
+}
+
+/** 音频依赖检测结果：用于前端在缺依赖时弹窗提示安装 */
+export interface AudioAvailability {
+  /** 音频链路（pulseaudio + ffmpeg）是否完整可用 */
+  ok: boolean;
+  /** 缺失的依赖名 */
+  missing: string[];
+  /** 面向用户的说明文案 */
+  message: string;
+  /** 推荐的一键安装命令 */
+  installCommand: string;
+  /** 检测过的依赖名（前端展示用） */
+  searched: string[];
+}
+
+/**
+ * 检测音频相关依赖。
+ * 注意：pulseaudio/ffmpeg 缺失只影响声音，浏览器画面和操作一切正常。
+ */
+export function audioAvailability(): AudioAvailability {
+  const missing: string[] = [];
+  if (!hasBin('pulseaudio')) missing.push('pulseaudio');
+  if (!hasBin('ffmpeg')) missing.push('ffmpeg');
+  if (missing.length === 0) {
+    return {
+      ok: true,
+      missing,
+      message: '',
+      installCommand: '',
+      searched: ['pulseaudio', 'ffmpeg'],
+    };
+  }
+  return {
+    ok: false,
+    missing,
+    message: `服务器未安装 ${missing.join('、')}，浏览器声音不可用（画面和操作正常）。`,
+    installCommand: 'sudo apt-get update && sudo apt-get install -y pulseaudio ffmpeg',
+    searched: ['pulseaudio', 'ffmpeg'],
+  };
+}
+
+/** 启动 pulseaudio（只起一次），并保证默认 sink 存在。返回是否可用 */
 export async function ensurePulse(): Promise<boolean> {
   if (pulseReady) return true;
   if (pulseStarting) return pulseStarting;
   pulseStarting = (async () => {
     try {
+      // 必须先判断可执行文件是否存在，再 spawn：cmd 不存在时 Node 会异步 emit('error')，
+      // 没有监听器会作为未捕获异常直接终止整个 Node 进程（打开浏览器服务就挂掉）。
+      if (!hasPulse()) {
+        console.warn('[browser-audio] 未检测到 pulseaudio，音频功能降级（浏览器其它功能正常）');
+        return false;
+      }
       fs.mkdirSync(PULSE_DIR, { recursive: true, mode: 0o700 });
       try {
         pactl(['info']);
@@ -49,16 +181,29 @@ export async function ensurePulse(): Promise<boolean> {
         /* 还没起来 */
       }
       const daemon = spawn(
-        'pulseaudio',
+        process.env.BT_PULSE_BIN || resolveBin('pulseaudio') || 'pulseaudio',
         [
           '--daemonize=no',
-          '--exit-idle-time=-1',
+          // 5 分钟没有客户端就自己退出：即使父进程被 kill -9，也不会永久残留
+          '--exit-idle-time=300',
           '-n',
           '--load=module-null-sink sink_name=bt_default sink_properties=device_description=bt_default',
           `--load=module-native-protocol-unix socket=${PULSE_SOCKET}`,
         ],
         { env: pulseEnv(), stdio: 'ignore', detached: true },
       );
+      // 兜底：即使随后进程消失/无权限，也不能再抛未捕获异常
+      daemon.on('error', (err) => {
+        console.warn('[browser-audio] pulseaudio 启动失败：', err.message);
+      });
+      // 自己退出了（空闲回收/被外部杀掉）要把状态复位，否则下次不会重拉
+      daemon.on('exit', () => {
+        if (pulseDaemon === daemon) {
+          pulseDaemon = null;
+          pulseReady = false;
+        }
+      });
+      pulseDaemon = daemon;
       daemon.unref();
       for (let i = 0; i < 40; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 150));
@@ -124,7 +269,7 @@ export async function startSessionAudio(
   if (!entry) return false;
   if (entry.ffmpeg) return true;
   const ffmpeg = spawn(
-    'ffmpeg',
+    resolveBin('ffmpeg') || 'ffmpeg',
     [
       '-nostdin',
       '-loglevel',

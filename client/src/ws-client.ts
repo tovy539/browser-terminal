@@ -50,6 +50,9 @@ export class TerminalSocket {
   private ws: WebSocket | null = null;
   private handlers = new Set<MessageHandler>();
   private binaryHandlers = new Set<(data: ArrayBuffer) => void>();
+  /** 最近一次收到消息的时间（用于发现"连着但没数据"的假死连接） */
+  private lastMessageAt = 0;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
   private openHandlers = new Set<OpenHandler>();
   private pending: string[] = [];
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -75,11 +78,14 @@ export class TerminalSocket {
       for (const raw of queue) {
         this.ws?.send(raw);
       }
+      this.startKeepalive();
       for (const h of this.openHandlers) h();
     };
 
     this.ws.binaryType = 'arraybuffer';
+    this.lastMessageAt = Date.now();
     this.ws.onmessage = (ev) => {
+      this.lastMessageAt = Date.now();
       if (ev.data instanceof ArrayBuffer) {
         for (const h of this.binaryHandlers) h(ev.data);
         return;
@@ -93,6 +99,7 @@ export class TerminalSocket {
     };
 
     this.ws.onclose = () => {
+      this.stopKeepalive();
       this.ws = null;
       if (this.openedOnce && !this.closedByUser) this.emitState(false);
       if (this.closedByUser) return;
@@ -134,6 +141,32 @@ export class TerminalSocket {
     this.ws = null;
   }
 
+  /** 应用层保活：定时 ping，长时间收不到任何消息就主动断开重连 */
+  private startKeepalive(): void {
+    this.stopKeepalive();
+    this.pingTimer = setInterval(() => {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      try {
+        this.ws.send(JSON.stringify({ type: 'ping' }));
+      } catch {
+        /* ignore */
+      }
+      const idleMs = Date.now() - this.lastMessageAt;
+      if (document.visibilityState === 'visible' && idleMs > 45_000) {
+        try {
+          this.ws.close();
+        } catch {
+          /* ignore */
+        }
+      }
+    }, 20_000);
+  }
+
+  private stopKeepalive(): void {
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    this.pingTimer = null;
+  }
+
   onBinary(handler: (data: ArrayBuffer) => void): () => void {
     this.binaryHandlers.add(handler);
     return () => this.binaryHandlers.delete(handler);
@@ -161,7 +194,8 @@ export class TerminalSocket {
     rows: number,
     connection?:
       | { kind: 'local' }
-      | { kind: 'ssh'; profileId: string; sessionPassword?: string },
+      | { kind: 'ssh'; profileId: string; sessionPassword?: string }
+      | { kind: 'anchor'; satelliteId: string },
   ): void {
     // baseUrl 让服务端知道浏览器实际访问的地址（可能带 nginx 子路径），远端窗口里的 cs 用它回调
     this.send({

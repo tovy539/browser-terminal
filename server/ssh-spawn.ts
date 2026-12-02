@@ -14,7 +14,8 @@ const shell = process.env.SHELL || '/bin/bash';
 
 export type PaneConnection =
   | { kind: 'local' }
-  | { kind: 'ssh'; profileId: string; /** 仅随 WebSocket attach 传递，不持久化 */ sessionPassword?: string };
+  | { kind: 'ssh'; profileId: string; /** 仅随 WebSocket attach 传递，不持久化 */ sessionPassword?: string }
+  | { kind: 'anchor'; satelliteId: string };
 
 export interface SpawnSpec {
   file: string;
@@ -89,6 +90,9 @@ export function resolveSpawnSpec(
 ): SpawnSpec {
   if (!connection || connection.kind === 'local') {
     return { file: shell, args: [], env: sanitizeShellEnv(process.env) };
+  }
+  if (connection.kind === 'anchor') {
+    return spawnErrorShell('信标窗口不需要本地 spawn');
   }
 
   const profile = getSshProfile(connection.profileId);

@@ -8,7 +8,30 @@ dist/
 certs/*.key
 certs/*.crt
 certs/*.pem
+certs/*.csr
+certs/*.srl
 *.log
 .DS_Store
 .qwen/
-package-lock.json
+
+# 信标运行时文件：会把接入令牌 / 设备 id 写回，绝不能入库
+beacon.json
+beacon.lock
+beacon.pid
+beacon.log
+beacon.id
+anchor.id
+
+# 通用凭据 / 私钥
+.env
+.env.*
+!.env.example
+id_rsa*
+id_ed25519*
+*.p12
+*.pfx
+
+# 信标程序构建产物与第三方源码（二进制较大，不入库；服务端从本地磁盘直接提供下载）
+satellite/build/
+satellite/dist/
+satellite/third_party/

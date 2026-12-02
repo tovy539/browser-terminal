@@ -1,3 +1,10 @@
+export interface ProxyPath {
+  /** 访问路径："/" 或 "/admin"，不带尾部斜杠 */
+  path: string;
+  /** 该路径是否需要 browser-terminal 登录认证 */
+  requireAuth: boolean;
+}
+
 export interface ProxyEntry {
   id: string;
   name: string;
@@ -7,9 +14,16 @@ export interface ProxyEntry {
   scheme: 'http' | 'https';
   /** 上游基础路径（默认 /） */
   basePath?: string;
-  /** 「打开」按钮附加的路径，例如 /admin */
-  openPath?: string;
+  /** 路径表：每个路径独立控制是否要登录认证 */
+  paths: ProxyPath[];
+  /** 默认路径（「打开」按钮跳转目标） */
+  defaultPath: string;
   createdAt?: string;
+}
+
+export interface ProxyPathInput {
+  path: string;
+  require_auth: boolean;
 }
 
 export interface ProxyInput {
@@ -18,7 +32,8 @@ export interface ProxyInput {
   host: string;
   port: number;
   scheme: 'http' | 'https';
-  open_path?: string;
+  paths: ProxyPathInput[];
+  default_path: string;
 }
 
 function parseError(body: unknown): string {

@@ -319,6 +319,7 @@ function connectionLabel(connection: PaneConnection | undefined): string {
     const hn = os.hostname();
     return hn ? `本机 · ${hn}` : '本机';
   }
+  if (connection.kind === 'anchor') return '信标';
   const profile = getSshProfile(connection.profileId);
   if (!profile) return 'SSH';
   return `${profile.username}@${profile.host}`;

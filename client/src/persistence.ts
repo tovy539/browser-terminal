@@ -38,6 +38,9 @@ function isPaneConnection(v: unknown): v is PaneConnection {
   if (o.kind === 'ssh' && typeof o.profileId === 'string' && o.profileId.length > 0) {
     return true;
   }
+  if (o.kind === 'anchor' && typeof o.satelliteId === 'string' && o.satelliteId.length > 0) {
+    return true;
+  }
   return false;
 }
 

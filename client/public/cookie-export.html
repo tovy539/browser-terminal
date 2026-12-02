@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>导出 Cookie</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #1e1e1e;
+    --panel: #252526;
+    --border: #3c3c3c;
+    --text: #e4e4e4;
+    --muted: #9d9d9d;
+    --accent: #4aa3ff;
+    --danger: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif;
+  }
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    padding: 16px 20px 12px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  h1 { margin: 0 0 2px; font-size: 18px; font-weight: 600; }
+  .meta { color: var(--muted); font-size: 12px; font-family: ui-monospace, Menlo, monospace; }
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 12px;
+  }
+  input[type="search"] {
+    flex: 1 1 220px;
+    min-width: 160px;
+    padding: 7px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: #1b1b1b;
+    color: var(--text);
+    font: inherit;
+    outline: none;
+  }
+  input[type="search"]:focus { border-color: var(--accent); }
+  select {
+    padding: 7px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: #1b1b1b;
+    color: var(--text);
+    font: inherit;
+    outline: none;
+  }
+  select:focus { border-color: var(--accent); }
+  button {
+    padding: 7px 12px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: #2d2d30;
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover:not(:disabled) { background: #38383c; }
+  button.primary { background: #0e639c; border-color: #0e639c; }
+  button.primary:hover:not(:disabled) { background: #1177bb; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  main { padding: 0 20px 28px; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td {
+    text-align: left;
+    padding: 7px 10px;
+    border-bottom: 1px solid #2f2f2f;
+    vertical-align: top;
+  }
+  th {
+    position: sticky;
+    top: 0;
+    background: var(--panel);
+    color: var(--muted);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  td.mono, th.mono { font-family: ui-monospace, Menlo, monospace; }
+  td.value {
+    max-width: 380px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  td.value:hover { white-space: normal; word-break: break-all; }
+  .badge {
+    display: inline-block;
+    margin-right: 4px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: #333;
+    color: #c9c9c9;
+    font-size: 11px;
+  }
+  .empty {
+    margin: 24px 0;
+    padding: 16px;
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+    color: var(--muted);
+  }
+  .empty.error { border-color: var(--danger); color: #fca5a5; }
+  footer {
+    padding: 10px 20px 24px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  #toast {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    padding: 8px 14px;
+    border-radius: 6px;
+    background: #333;
+    border: 1px solid var(--border);
+    color: var(--text);
+    opacity: 0;
+    transition: opacity 0.15s;
+    pointer-events: none;
+  }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>导出 Cookie</h1>
+  <div class="meta">
+    <span id="session">会话：—</span>
+    <span id="count"></span>
+  </div>
+  <div class="toolbar">
+    <input id="filter" type="search" placeholder="筛选域名 / 名称" autocomplete="off" />
+    <select id="format" title="导出格式">
+      <option value="json">JSON</option>
+      <option value="txt">TXT（Netscape）</option>
+      <option value="keyvalue">Key-Value</option>
+    </select>
+    <button id="copy" disabled>复制</button>
+    <button id="download" disabled>下载</button>
+    <button id="reload" class="primary" title="重新从无头浏览器读取">刷新</button>
+  </div>
+</header>
+<main>
+  <p id="empty" class="empty" hidden></p>
+  <div class="table-wrap">
+    <table id="table" hidden>
+      <thead>
+        <tr>
+          <th>名称</th>
+          <th>域名</th>
+          <th>路径</th>
+          <th>值</th>
+          <th>过期时间</th>
+          <th>属性</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</main>
+<footer>
+  数据来自服务器上该浏览器会话（无头 Chrome）的当前 cookie，只读导出；关闭本页不会影响浏览器会话。
+</footer>
+<div id="toast"></div>
+
+<script>
+(() => {
+  const params = new URLSearchParams(location.search);
+  const sessionId = (params.get('id') || '').trim();
+  const $ = (sel) => document.querySelector(sel);
+  const tbody = $('#table tbody');
+  let allCookies = [];
+
+  function toast(text) {
+    const el = $('#toast');
+    el.textContent = text;
+    el.classList.add('show');
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => el.classList.remove('show'), 2200);
+  }
+
+  function fmtExpires(c) {
+    if (c.session || !c.expires || c.expires < 0) return '会话';
+    const d = new Date(c.expires * 1000);
+    return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString('zh-CN', { hour12: false });
+  }
+
+  function attrs(c) {
+    const out = [];
+    if (c.httpOnly) out.push('<span class="badge">HttpOnly</span>');
+    if (c.secure) out.push('<span class="badge">Secure</span>');
+    if (c.sameSite === 'Strict' || c.sameSite === 'Lax' || c.sameSite === 'None') {
+      out.push('<span class="badge">' + c.sameSite + '</span>');
+    }
+    return out.join('');
+  }
+
+  function filteredCookies() {
+    const q = ($('#filter').value || '').trim().toLowerCase();
+    if (!q) return allCookies;
+    return allCookies.filter((c) =>
+      String(c.name || '').toLowerCase().includes(q) ||
+      String(c.domain || '').toLowerCase().includes(q));
+  }
+
+  function render() {
+    const q = ($('#filter').value || '').trim().toLowerCase();
+    const rows = filteredCookies();
+    tbody.textContent = '';
+    for (const c of rows) {
+      const tr = document.createElement('tr');
+      const cells = [
+        { text: c.name || '', cls: 'mono' },
+        { text: c.domain || '', cls: 'mono' },
+        { text: c.path || '/', cls: 'mono' },
+        { text: c.value || '', cls: 'mono value', title: c.value || '' },
+        { text: fmtExpires(c), cls: 'mono' },
+      ];
+      for (const cell of cells) {
+        const td = document.createElement('td');
+        td.textContent = cell.text;
+        if (cell.cls) td.className = cell.cls;
+        if (cell.title) td.title = cell.title;
+        tr.appendChild(td);
+      }
+      const td = document.createElement('td');
+      td.innerHTML = attrs(c);
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    }
+    $('#table').hidden = rows.length === 0;
+    const total = allCookies.length;
+    $('#count').textContent = q ? `（筛选 ${rows.length} / 共 ${total} 条）` : `（共 ${total} 条）`;
+    // 导出/复制只针对当前筛选结果
+    const disabled = rows.length === 0;
+    $('#copy').disabled = disabled;
+    $('#download').disabled = disabled;
+    syncButtonTitles();
+    if (!disabled) return;
+    const empty = $('#empty');
+    empty.hidden = false;
+    empty.className = 'empty';
+    empty.textContent = q ? '没有匹配的 cookie。' : '该会话当前没有 cookie。';
+  }
+
+  const FORMATS = {
+    json: { label: 'JSON', ext: 'json', mime: 'application/json' },
+    txt: { label: 'TXT（Netscape）', ext: 'txt', mime: 'text/plain' },
+    keyvalue: { label: 'Key-Value', ext: 'txt', mime: 'text/plain' },
+  };
+
+  function currentFormat() {
+    return FORMATS[$('#format').value] || FORMATS.json;
+  }
+
+  function formatText(cookies) {
+    const fmt = $('#format').value;
+    if (fmt === 'txt') return netscape(cookies);
+    if (fmt === 'keyvalue') {
+      // Cookie 请求头风格：name=value; name2=value2
+      return cookies.map((c) => String(c.name || '') + '=' + String(c.value || '')).join('; ');
+    }
+    return JSON.stringify(cookies, null, 2);
+  }
+
+  function syncButtonTitles() {
+    const fmt = currentFormat();
+    $('#copy').title = '复制筛选结果（' + fmt.label + '）';
+    $('#download').title = '下载筛选结果（' + fmt.label + '）';
+  }
+
+  function save(filename, text, mime) {
+    const blob = new Blob([text], { type: mime });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(a.href);
+      a.remove();
+    }, 1500);
+  }
+
+  function netscape(cookies) {
+    const lines = [
+      '# Netscape HTTP Cookie File',
+      '# https://curl.se/docs/http-cookies.html',
+      '# This file was generated by browser-terminal',
+      '',
+    ];
+    for (const c of cookies) {
+      const domain = c.domain || '';
+      const includeSub = domain.startsWith('.') ? 'TRUE' : 'FALSE';
+      const path = c.path || '/';
+      const secure = c.secure ? 'TRUE' : 'FALSE';
+      const expiry = c.session || !c.expires || c.expires < 0 ? '0' : String(Math.floor(c.expires));
+      lines.push([domain, includeSub, path, secure, expiry, c.name || '', c.value || ''].join('\t'));
+    }
+    return lines.join('\n') + '\n';
+  }
+
+  function stamp() {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes());
+  }
+
+  async function load(showLoading) {
+    if (!sessionId) {
+      const empty = $('#empty');
+      empty.hidden = false;
+      empty.className = 'empty error';
+      empty.textContent = '缺少会话 id：请从「无头浏览器 → 设置 → 导出 cookie」打开本页。';
+      return;
+    }
+    $('#session').textContent = '会话：' + sessionId;
+    if (showLoading) {
+      const empty = $('#empty');
+      empty.hidden = false;
+      empty.className = 'empty';
+      empty.textContent = '正在读取…';
+    }
+    try {
+      const res = await fetch('/api/browser/cookies?id=' + encodeURIComponent(sessionId), {
+        credentials: 'include',
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.detail || ('HTTP ' + res.status));
+      allCookies = Array.isArray(body.cookies) ? body.cookies : [];
+      $('#empty').hidden = allCookies.length > 0 || ($('#filter').value || '').trim() !== '';
+      if (showLoading) $('#empty').textContent = '';
+      render();
+    } catch (e) {
+      allCookies = [];
+      const empty = $('#empty');
+      empty.hidden = false;
+      empty.className = 'empty error';
+      empty.textContent =
+        '读取失败：' + (e instanceof Error ? e.message : String(e)) +
+        (String(e).includes('登录') ? '（请先在浏览器终端页面登录后再打开本页）' : '');
+      $('#table').hidden = true;
+      $('#count').textContent = '';
+      $('#copy').disabled = true;
+      $('#download').disabled = true;
+    }
+  }
+
+  $('#filter').addEventListener('input', render);
+  $('#format').addEventListener('change', syncButtonTitles);
+  $('#reload').addEventListener('click', () => load(true));
+  $('#copy').addEventListener('click', async () => {
+    const rows = filteredCookies();
+    if (rows.length === 0) return;
+    const fmt = currentFormat();
+    const text = formatText(rows);
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      toast('已复制 ' + rows.length + ' 条 cookie（' + fmt.label + '）');
+    } catch {
+      toast('复制失败，请改用「下载」');
+    }
+  });
+  $('#download').addEventListener('click', () => {
+    const rows = filteredCookies();
+    if (rows.length === 0) return;
+    const fmt = currentFormat();
+    save('cookies-' + sessionId.slice(0, 8) + '-' + stamp() + '.' + fmt.ext, formatText(rows), fmt.mime);
+    toast('已下载 ' + rows.length + ' 条 cookie（' + fmt.label + '）');
+  });
+
+  load(true);
+})();
+</script>
+</body>
+</html>

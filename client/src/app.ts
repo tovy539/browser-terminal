@@ -21,8 +21,12 @@ import { initStateSync, markRevision, pushState } from './state-sync';
 import { TerminalPane } from './terminal-pane';
 import { bindBackdropDismiss } from './modal-backdrop';
 import { ServiceManagerUi } from './service-manager-ui';
+import { CronUi } from './cron-ui';
 import { ProxyUi } from './proxy-ui';
+import { SatelliteUi } from './satellite-ui';
+import { ProcessUi } from './process-ui';
 import { BrowserLauncher } from './browser-launcher';
+import { FileTransferUi } from './file-transfer-ui';
 import {
   clampScrollbackLines,
   MAX_TERMINAL_SCROLLBACK_LINES,
@@ -36,6 +40,7 @@ import type {
   TerminalAttachConnection,
 } from './types';
 import { terminalSocket } from './ws-client';
+import { satelliteApi } from './satellite-api';
 import {
   applyThemePaletteToDocument,
   defaultThemePalette,
@@ -51,9 +56,19 @@ import {
 } from './host-metrics-api';
 import { randomId } from './uuid';
 
-const TAB_ICON_PROXY = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h13"/><polyline points="14 5 17 8 14 11"/><path d="M20 16H7"/><polyline points="10 13 7 16 10 19"/></svg>`;
+/** 文件传输：左右双向箭头（两侧互传） */
+const TAB_ICON_TRANSFER = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h13"/><polyline points="14 5 17 8 14 11"/><path d="M20 16H7"/><polyline points="10 13 7 16 10 19"/></svg>`;
+
+/** 反代：左右两个方块 + 中间转发箭头 */
+const TAB_ICON_PROXY = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5" width="6" height="6" rx="1"/><rect x="15.5" y="13" width="6" height="6" rx="1"/><path d="M9 8h4.5a2 2 0 0 1 2 2v2"/><polyline points="13.5 10 15.5 12 11.5 12"/></svg>`;
 
 const TAB_ICON_SERVICES = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="5" rx="1.25"/><rect x="3" y="10" width="18" height="5" rx="1.25"/><rect x="3" y="16" width="18" height="5" rx="1.25"/><circle cx="7.25" cy="6.5" r="0.9" fill="currentColor" stroke="none"/><circle cx="7.25" cy="12.5" r="0.9" fill="currentColor" stroke="none"/><circle cx="7.25" cy="18.5" r="0.9" fill="currentColor" stroke="none"/></svg>`;
+
+const TAB_ICON_CRON = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>`;
+
+const TAB_ICON_BEACON = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 21h11"/><path d="M9.5 21 12 6.5 14.5 21"/><circle cx="12" cy="4.3" r="1.7"/><path d="M8 7.5 4.5 5.5"/><path d="M16 7.5 19.5 5.5"/></svg>`;
+
+const TAB_ICON_PROCESS = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 12 7 12 9.5 5.5 13.5 18.5 16 12 21 12"/></svg>`;
 
 const TAB_ICON_LOGOUT = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>`;
 
@@ -100,6 +115,15 @@ function sshAuthTypeLabel(p: SshProfilePublic): string {
   return '私钥（自定义）';
 }
 
+/** 启动页：界面与数据就绪后隐藏；兜底超时也会隐藏，避免一直盖住页面 */
+export function hideBootSplash(): void {
+  const el = document.getElementById('boot-splash');
+  if (!el || el.dataset.done) return;
+  el.dataset.done = '1';
+  el.classList.add('boot-splash-done');
+  window.setTimeout(() => el.remove(), 320);
+}
+
 export class App {
   private state: AppState;
   private applyingRemote = false;
@@ -141,6 +165,21 @@ export class App {
   private appToastTimer: ReturnType<typeof setTimeout> | null = null;
   private connLostEl!: HTMLElement;
   private connLostTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 是否已经连上过一次（用于区分"首次连接"和"断线重连"） */
+  private everConnected = false;
+  /**
+   * 本地刚做过结构性改动（split/close）时记一笔：
+   * 如果随后收到的远端布局把新窗口丢了（说明另一个客户端的旧布局覆盖了我们），
+   * 就用服务端的最新 revision 再推一次本地布局，保证这次操作不被吞掉。
+   */
+  private layoutGuard: {
+    tabId: string;
+    panes: Set<string>;
+    /** 这次操作删掉的窗口：如果又被别的客户端带回来，也要重推 */
+    removed: Set<string>;
+    until: number;
+    retried: boolean;
+  } | null = null;
   /** 断线后稍等一下再弹框，短暂抖动（自动重连成功）就不打扰 */
   private static readonly DISCONNECT_PROMPT_DELAY_MS = 1200;
   private cachedMetricsConnection: TerminalAttachConnection | null = null;
@@ -158,8 +197,13 @@ export class App {
   private visualStyleSelect: HTMLSelectElement;
   private themePaletteApplyTimer: ReturnType<typeof setTimeout> | null = null;
   private serviceManagerUi: ServiceManagerUi;
+  private cronUi: CronUi;
+  private processUi: ProcessUi;
   private proxyUi: ProxyUi;
+  private satelliteUi: SatelliteUi;
   private browserLauncher: BrowserLauncher;
+  private fileTransferUi: FileTransferUi;
+  private ftBusyTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -170,8 +214,12 @@ export class App {
         <div class="tab-bar-strip">
           <div class="tab-bar" role="tablist"></div>
           <div class="tab-bar-actions">
+            <button type="button" class="tab-action-btn ft-btn" title="文件传输" aria-label="文件传输">${TAB_ICON_TRANSFER}</button>
             <button type="button" class="tab-action-btn proxy-btn" title="反代" aria-label="反代">${TAB_ICON_PROXY}</button>
+            <button type="button" class="tab-action-btn cron-btn" title="定时任务" aria-label="定时任务">${TAB_ICON_CRON}</button>
             <button type="button" class="tab-action-btn services-btn" title="服务管理" aria-label="服务管理">${TAB_ICON_SERVICES}</button>
+            <button type="button" class="tab-action-btn process-btn" title="进程管理器" aria-label="进程管理器">${TAB_ICON_PROCESS}</button>
+            <button type="button" class="tab-action-btn satellite-btn" title="信标" aria-label="信标">${TAB_ICON_BEACON}</button>
             <button type="button" class="tab-action-btn settings-open-btn" title="设置" aria-label="设置">⚙</button>
             <button type="button" class="tab-action-btn logout-btn" title="退出登录" aria-label="退出登录">${TAB_ICON_LOGOUT}</button>
           </div>
@@ -188,6 +236,22 @@ export class App {
               <p class="conn-lost-text">与服务器的连接已断开，可能是服务正在重启。点击「确定」刷新页面重新连接。</p>
               <div class="conn-lost-actions">
                 <button type="button" class="btn-primary conn-lost-reload">确定（刷新页面）</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="app-overlay modal-overlay logout-confirm-overlay" hidden>
+          <div class="modal logout-confirm-dialog" role="alertdialog" aria-labelledby="logout-confirm-title">
+            <header class="modal-header">
+              <div class="modal-header-text">
+                <h2 id="logout-confirm-title">退出登录？</h2>
+              </div>
+            </header>
+            <div class="modal-body">
+              <p class="logout-confirm-text">退出后需要重新输入访问密码才能继续使用，确定要退出吗？</p>
+              <div class="conn-lost-actions">
+                <button type="button" class="btn-secondary logout-cancel">取消</button>
+                <button type="button" class="btn-primary logout-confirm">退出登录</button>
               </div>
             </div>
           </div>
@@ -225,93 +289,153 @@ export class App {
               <h2 id="settings-title">设置</h2>
             </div>
             <div class="settings-header-actions">
-              <button type="button" class="settings-theme-reset">恢复默认</button>
               <button type="button" class="modal-close settings-close" aria-label="关闭">×</button>
             </div>
           </header>
           <div class="modal-body settings-body">
-            <section class="settings-card settings-card-stack">
-              <div class="settings-compact-row settings-compact-row-duo">
-                <label class="settings-field settings-field-inline settings-field-compact">
-                  <span>标签页位置</span>
-                  <select class="settings-tab-position">
-                    <option value="top">上</option>
-                    <option value="bottom">下</option>
-                    <option value="left">左</option>
-                    <option value="right">右</option>
-                  </select>
-                </label>
-                <label class="settings-field settings-field-inline settings-field-compact">
-                  <span>界面风格</span>
-                  <select class="settings-visual-style">
-                    <option value="flat">纯色</option>
-                    <option value="gradient">渐变</option>
-                  </select>
-                </label>
+            <nav class="settings-nav" aria-label="设置分类">
+              <button type="button" class="settings-nav-btn" data-settings-page="basic">基础设置</button>
+              <button type="button" class="settings-nav-btn" data-settings-page="ssh">SSH 远程</button>
+              <button type="button" class="settings-nav-btn" data-settings-page="agent">OpenAI 接口</button>
+            </nav>
+            <div class="settings-content">
+            <section class="settings-card settings-card-stack" data-page="basic">
+              <div class="settings-card-head">
+                <h3 class="settings-card-title">基础设置</h3>
+                <span class="settings-card-hint">外观与终端行为</span>
               </div>
-              <div class="settings-compact-row settings-compact-row-theme">
-                <div class="settings-field settings-theme-color-field">
-                  <span>背景色</span>
-                  <label class="settings-color-swatch">
-                    <input type="color" class="settings-theme-color" data-theme-key="themeBackground" value="#252526" title="页面与终端背景" aria-label="背景色" />
-                    <span class="settings-color-swatch-fill" aria-hidden="true"></span>
+              <div class="settings-section">
+                <h4 class="settings-section-title">外观</h4>
+                <div class="settings-compact-row settings-compact-row-duo">
+                  <label class="settings-field settings-field-inline settings-field-compact">
+                    <span>标签页位置</span>
+                    <select class="settings-tab-position">
+                      <option value="top">上</option>
+                      <option value="bottom">下</option>
+                      <option value="left">左</option>
+                      <option value="right">右</option>
+                    </select>
+                  </label>
+                  <label class="settings-field settings-field-inline settings-field-compact">
+                    <span>界面风格</span>
+                    <select class="settings-visual-style">
+                      <option value="flat">纯色</option>
+                      <option value="gradient">渐变</option>
+                    </select>
                   </label>
                 </div>
-                <div class="settings-field settings-theme-color-field">
-                  <span>UI 色</span>
-                  <label class="settings-color-swatch">
-                    <input type="color" class="settings-theme-color" data-theme-key="themeUi" value="#2d2d2d" title="标签栏、弹窗、卡片等" aria-label="UI 色" />
-                    <span class="settings-color-swatch-fill" aria-hidden="true"></span>
+                <div class="settings-compact-row settings-compact-row-theme">
+                  <div class="settings-field settings-theme-color-field">
+                    <label class="settings-color-swatch">
+                      <input type="color" class="settings-theme-color" data-theme-key="themeBackground" value="#252526" title="页面与终端背景" aria-label="背景色" />
+                      <span class="settings-color-swatch-fill" aria-hidden="true"></span>
+                    </label>
+                    <span class="settings-color-label">背景色</span>
+                  </div>
+                  <div class="settings-field settings-theme-color-field">
+                    <label class="settings-color-swatch">
+                      <input type="color" class="settings-theme-color" data-theme-key="themeUi" value="#2d2d2d" title="标签栏、弹窗、卡片等" aria-label="UI 色" />
+                      <span class="settings-color-swatch-fill" aria-hidden="true"></span>
+                    </label>
+                    <span class="settings-color-label">UI 色</span>
+                  </div>
+                  <div class="settings-field settings-theme-color-field">
+                    <label class="settings-color-swatch">
+                      <input type="color" class="settings-theme-color" data-theme-key="themeText" value="#cccccc" title="界面文字" aria-label="文字色" />
+                      <span class="settings-color-swatch-fill" aria-hidden="true"></span>
+                    </label>
+                    <span class="settings-color-label">文字色</span>
+                  </div>
+                </div>
+              </div>
+              <div class="settings-section">
+                <h4 class="settings-section-title">终端与浏览器</h4>
+                <div class="settings-compact-row settings-compact-row-duo">
+                  <label class="settings-field settings-field-inline settings-field-compact">
+                    <span>缓存(行)</span>
+                    <input
+                      type="number"
+                      class="settings-terminal-scrollback"
+                      min="${MIN_TERMINAL_SCROLLBACK_LINES}"
+                      max="${MAX_TERMINAL_SCROLLBACK_LINES}"
+                      step="100"
+                    />
+                  </label>
+                  <label class="settings-field settings-field-inline settings-field-compact">
+                    <span>浏览器会话</span>
+                    <input
+                      type="number"
+                      class="settings-browser-limit"
+                      min="1"
+                      max="8"
+                      step="1"
+                    />
                   </label>
                 </div>
-                <div class="settings-field settings-theme-color-field">
-                  <span>文字色</span>
-                  <label class="settings-color-swatch">
-                    <input type="color" class="settings-theme-color" data-theme-key="themeText" value="#cccccc" title="界面文字" aria-label="文字色" />
-                    <span class="settings-color-swatch-fill" aria-hidden="true"></span>
+                <div class="settings-compact-row settings-compact-row-checks">
+                  <label class="settings-field settings-ui-check">
+                    <input type="checkbox" class="settings-hide-hint-bar" />
+                    <span>隐藏底部状态栏</span>
+                  </label>
+                  <label class="settings-field settings-ui-check">
+                    <input type="checkbox" class="settings-hide-tab-bar" />
+                    <span>隐藏标签栏</span>
                   </label>
                 </div>
               </div>
-              <div class="settings-compact-row settings-compact-row-duo">
-                <label class="settings-field settings-field-inline settings-field-compact">
-                  <span>缓存(行)</span>
-                  <input
-                    type="number"
-                    class="settings-terminal-scrollback"
-                    min="${MIN_TERMINAL_SCROLLBACK_LINES}"
-                    max="${MAX_TERMINAL_SCROLLBACK_LINES}"
-                    step="100"
-                  />
-                </label>
-                <label class="settings-field settings-field-inline settings-field-compact">
-                  <span>浏览器会话</span>
-                  <input
-                    type="number"
-                    class="settings-browser-limit"
-                    min="1"
-                    max="8"
-                    step="1"
-                  />
-                </label>
-              </div>
-              <div class="settings-compact-row settings-compact-row-checks">
-                <label class="settings-field settings-ui-check">
-                  <input type="checkbox" class="settings-hide-hint-bar" />
-                  <span>隐藏底部状态栏</span>
-                </label>
-                <label class="settings-field settings-ui-check">
-                  <input type="checkbox" class="settings-hide-tab-bar" />
-                  <span>隐藏标签栏</span>
-                </label>
+              <div class="settings-row settings-row-actions settings-basic-reset-row">
+                <span class="settings-card-hint">将外观与终端行为恢复为默认值</span>
+                <button type="button" class="btn-add-ssh settings-theme-reset settings-basic-reset">恢复默认</button>
               </div>
             </section>
-            <section class="settings-card">
+            <section class="settings-card" data-page="ssh">
               <div class="settings-card-head">
                 <h3 class="settings-card-title">SSH 远程连接</h3>
                 <button type="button" class="btn-add-ssh">+ 添加连接</button>
               </div>
               <ul class="ssh-profile-list"></ul>
             </section>
+            <section class="settings-card" data-page="agent">
+              <div class="settings-card-head">
+                <h3 class="settings-card-title">OpenAI 接口（bt_agent）</h3>
+                <span class="settings-card-hint" data-agent-saved-at></span>
+              </div>
+              <label class="settings-field">
+                <span>接口地址（OpenAI 兼容）</span>
+                <input
+                  type="text"
+                  class="settings-agent-url"
+                  placeholder="https://api.openai.com/v1"
+                />
+              </label>
+              <label class="settings-field">
+                <span>API Key（保存在服务端，不回显明文）</span>
+                <input type="password" class="settings-agent-key" placeholder="留空表示不修改" autocomplete="off" />
+              </label>
+              <div class="settings-row settings-row-model">
+                <label class="settings-field settings-field-grow">
+                  <span>模型</span>
+                  <input type="text" class="settings-agent-model" placeholder="gpt-4o-mini" />
+                </label>
+                <button type="button" class="btn-add-ssh settings-agent-models">查询模型</button>
+              </div>
+              <div class="settings-compact-row settings-compact-row-checks">
+                <label class="settings-field settings-ui-check">
+                  <input type="checkbox" class="settings-agent-search" />
+                  <span>允许联网搜索</span>
+                </label>
+                <label class="settings-field settings-ui-check">
+                  <input type="checkbox" class="settings-agent-fetch" />
+                  <span>允许抓取网页</span>
+                </label>
+              </div>
+              <div class="settings-row settings-row-actions">
+                <button type="button" class="btn-save settings-agent-save">保存</button>
+                <button type="button" class="btn-add-ssh settings-agent-test">测试连接</button>
+                <span class="settings-agent-status"></span>
+              </div>
+            </section>
+            </div>
           </div>
         </div>
       </div>
@@ -443,14 +567,33 @@ export class App {
     this.hintDiskWriteEl = this.hintBarMetricsEl.querySelector('.hint-disk-write')!;
 
     this.serviceManagerUi = new ServiceManagerUi(this.root);
+    this.cronUi = new CronUi(this.root);
+    this.processUi = new ProcessUi(this.root);
     this.proxyUi = new ProxyUi(this.root);
+    this.satelliteUi = new SatelliteUi(this.root);
     this.browserLauncher = new BrowserLauncher(this.root);
+    this.fileTransferUi = new FileTransferUi(this.root);
     this.root.querySelector('.proxy-btn')?.addEventListener('click', () => {
       this.proxyUi.open();
+    });
+    this.root.querySelector('.cron-btn')?.addEventListener('click', () => {
+      this.cronUi.open();
+    });
+    this.root.querySelector('.process-btn')?.addEventListener('click', () => {
+      this.processUi.open();
     });
     this.root.querySelector('.services-btn')?.addEventListener('click', () => {
       this.serviceManagerUi.open();
     });
+    this.root.querySelector('.satellite-btn')?.addEventListener('click', () => {
+      this.satelliteUi.open();
+    });
+    this.root.querySelector('.ft-btn')?.addEventListener('click', () => {
+      this.fileTransferUi.open();
+    });
+    // 有传输在跑时图标转起来（弹层没开也能看到）
+    this.ftBusyTimer = setInterval(() => void this.refreshFtBusy(), 3000);
+    void this.refreshFtBusy();
 
     this.bindSettings();
     this.bindTabBarEdgeReveal();
@@ -508,6 +651,8 @@ export class App {
     terminalSocket.onState((connected) => this.onSocketConnectionState(connected));
     this.bindKeys();
     this.syncHostMetricsPolling();
+    // 兜底：任何情况下启动页最多停留 12 秒
+    window.setTimeout(hideBootSplash, 12_000);
   }
 
   private onSocketConnectionState(connected: boolean): void {
@@ -517,16 +662,36 @@ export class App {
         this.connLostTimer = null;
       }
       this.connLostEl.hidden = true;
+      // 断线重连：服务端重启后旧 session 全没了，必须让每个窗口重新 attach
+      if (this.everConnected) {
+        for (const pane of this.panes.values()) pane.reattachAfterReconnect();
+      }
+      this.everConnected = true;
       return;
     }
     if (this.connLostEl.hidden === false || this.connLostTimer) return;
     this.connLostTimer = setTimeout(() => {
       this.connLostTimer = null;
       this.connLostEl.hidden = false;
+      hideBootSplash();
     }, App.DISCONNECT_PROMPT_DELAY_MS);
   }
 
   private applyRemoteState(state: AppState, revision: number): void {
+    // 本地刚 split/close 过：若远端状态把新窗口弄丢了，重新推一次本地布局（只重试一次）
+    const guard = this.layoutGuard;
+    if (guard && Date.now() < guard.until && !guard.retried) {
+      const remoteTab = state.tabs.find((t) => t.id === guard.tabId);
+      const remotePanes = remoteTab ? collectPaneIds(remoteTab.layout) : [];
+      const lost = [...guard.panes].some((id) => !remotePanes.includes(id));
+      const resurrected = [...guard.removed].some((id) => remotePanes.includes(id));
+      if (lost || resurrected) {
+        guard.retried = true;
+        markRevision(revision);
+        pushState(this.state);
+        return;
+      }
+    }
     this.applyingRemote = true;
     markRevision(revision);
     const next = JSON.parse(JSON.stringify(state)) as AppState;
@@ -556,6 +721,8 @@ export class App {
       this.renderTabs();
       this.renderWorkspace();
       this.lastStateFingerprint = fingerprint;
+      // 首帧渲染完成 = 界面与数据就绪，撤掉启动页
+      hideBootSplash();
     } else if (fingerprint !== this.lastStateFingerprint) {
       this.renderTabs();
       this.renderWorkspace();
@@ -569,15 +736,277 @@ export class App {
   }
 
   private bindLogout(): void {
+    const confirmEl = this.root.querySelector<HTMLElement>('.logout-confirm-overlay')!;
+    const closeConfirm = (): void => {
+      confirmEl.hidden = true;
+    };
     this.root.querySelector('.logout-btn')?.addEventListener('click', () => {
+      confirmEl.hidden = false;
+    });
+    this.root.querySelector('.logout-cancel')?.addEventListener('click', closeConfirm);
+    this.root.querySelector('.logout-confirm')?.addEventListener('click', () => {
+      closeConfirm();
       terminalSocket.close();
       void logoutSession();
     });
+    bindBackdropDismiss(confirmEl, closeConfirm);
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !confirmEl.hidden) closeConfirm();
+    });
+  }
+
+  /** 文件传输图标动画：后台有任务在跑时加动效 class */
+  private async refreshFtBusy(): Promise<void> {
+    const btn = this.root.querySelector('.ft-btn');
+    if (!btn) return;
+    const busy = await FileTransferUi.hasActiveJobs();
+    btn.classList.toggle('ft-btn-busy', busy);
   }
 
   private bindSettings(): void {
     const openBtn = this.root.querySelector('.settings-open-btn')!;
     const closeBtn = this.root.querySelector('.settings-close')!;
+    // 左侧目录分页：一次只显示一页，避免设置面板过高
+    const settingsNav = this.root.querySelector('.settings-nav');
+    const settingsContent = this.root.querySelector('.settings-content');
+    const switchSettingsPage = (page: string): void => {
+      settingsNav?.querySelectorAll<HTMLElement>('.settings-nav-btn').forEach((btn) => {
+        btn.classList.toggle('is-active', btn.dataset.settingsPage === page);
+      });
+      settingsContent?.querySelectorAll<HTMLElement>('[data-page]').forEach((card) => {
+        card.hidden = card.dataset.page !== page;
+      });
+      if (page === 'agent') void loadAgentConfig();
+    };
+    settingsNav?.addEventListener('click', (event) => {
+      const btn = (event.target as HTMLElement).closest<HTMLElement>('.settings-nav-btn');
+      if (btn?.dataset.settingsPage) switchSettingsPage(btn.dataset.settingsPage);
+    });
+    switchSettingsPage('basic');
+    // bt_agent 的 AI 接口配置
+    const agentUrl = this.root.querySelector('.settings-agent-url') as HTMLInputElement | null;
+    const agentModel = this.root.querySelector('.settings-agent-model') as HTMLInputElement | null;
+    const agentKey = this.root.querySelector('.settings-agent-key') as HTMLInputElement | null;
+    const agentSearch = this.root.querySelector('.settings-agent-search') as HTMLInputElement | null;
+    const agentFetch = this.root.querySelector('.settings-agent-fetch') as HTMLInputElement | null;
+    const agentStatus = this.root.querySelector('.settings-agent-status') as HTMLElement | null;
+    const setAgentStatus = (text: string, ok = true): void => {
+      if (!agentStatus) return;
+      agentStatus.textContent = text;
+      agentStatus.style.color = ok ? '' : '#ff8b8b';
+    };
+    /** 配置上次保存时间：2026-11-25 15:20 */
+    const fmtSavedAt = (iso: string): string => {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return iso;
+      const p = (n: number): string => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+    };
+    const loadAgentConfig = async (): Promise<void> => {
+      try {
+        const res = await fetch('api/agent/config', { credentials: 'include', cache: 'no-store' });
+        if (!res.ok) return;
+        const cfg = (await res.json()) as {
+          url?: string;
+          model?: string;
+          hasKey?: boolean;
+          keyHint?: string;
+          searchEnabled?: boolean;
+          fetchEnabled?: boolean;
+          savedAt?: string;
+        };
+        if (agentUrl && cfg.url) agentUrl.value = cfg.url;
+        if (agentModel && cfg.model) agentModel.value = cfg.model;
+        if (agentSearch) agentSearch.checked = cfg.searchEnabled !== false;
+        if (agentFetch) agentFetch.checked = cfg.fetchEnabled !== false;
+        if (agentKey) {
+          agentKey.value = '';
+          agentKey.placeholder = cfg.hasKey ? `已保存（${cfg.keyHint ?? ''}）· 留空不修改` : '尚未配置';
+        }
+        const savedAtEl = this.root.querySelector('[data-agent-saved-at]') as HTMLElement | null;
+        if (savedAtEl) {
+          savedAtEl.textContent = cfg.savedAt ? `已保存 ${fmtSavedAt(cfg.savedAt)}` : '尚未保存';
+        }
+      } catch {
+        /* 没登录或服务端没启动时忽略 */
+      }
+    };
+    // ---- 模型列表：点「查询模型」拉取 <base>/models，双击填入 ----
+    let agentModelsOverlay: HTMLElement | null = null;
+    const agentModelsState = { all: [] as string[], filter: '', hint: '' };
+
+    const renderAgentModels = (listEl: HTMLElement): void => {
+      const status = agentModelsOverlay?.querySelector('.agent-models-status') as HTMLElement | null;
+      if (status) status.textContent = agentModelsState.hint;
+      const f = agentModelsState.filter.trim().toLowerCase();
+      const items = agentModelsState.all.filter((m) => !f || m.toLowerCase().includes(f));
+      listEl.innerHTML = '';
+      if (!items.length) {
+        const li = document.createElement('li');
+        li.className = 'agent-models-empty';
+        li.textContent = agentModelsState.all.length ? '没有匹配的模型' : agentModelsState.hint || '暂无模型';
+        listEl.appendChild(li);
+        return;
+      }
+      for (const name of items) {
+        const li = document.createElement('li');
+        li.className = 'agent-models-item';
+        li.textContent = name;
+        li.title = '双击填入模型';
+        li.addEventListener('dblclick', () => {
+          const input = this.root.querySelector('.settings-agent-model') as HTMLInputElement | null;
+          if (input) input.value = name;
+          closeAgentModels();
+          setAgentStatus(`已选择模型 ${name}`);
+        });
+        listEl.appendChild(li);
+      }
+    };
+
+    const closeAgentModels = (): void => {
+      if (agentModelsOverlay) agentModelsOverlay.hidden = true;
+    };
+
+    const buildAgentModelsOverlay = (): HTMLElement => {
+      const overlay = document.createElement('div');
+      overlay.className = 'modal-overlay agent-models-overlay';
+      overlay.hidden = true;
+      overlay.innerHTML = `
+        <div class="modal agent-models-dialog" role="dialog" aria-label="模型列表">
+          <header class="modal-header">
+            <div class="modal-header-text"><h2>选择模型</h2></div>
+            <div class="modal-header-actions">
+              <button type="button" class="modal-close agent-models-close" aria-label="关闭">×</button>
+            </div>
+          </header>
+          <div class="agent-models-body">
+            <input type="text" class="agent-models-filter" placeholder="筛选模型…" autocomplete="off" spellcheck="false" />
+            <ul class="agent-models-list"></ul>
+            <p class="agent-models-status"></p>
+          </div>
+        </div>`;
+      const listEl = overlay.querySelector('.agent-models-list') as HTMLElement;
+      const filterEl = overlay.querySelector('.agent-models-filter') as HTMLInputElement;
+      overlay.querySelector('.agent-models-close')?.addEventListener('click', closeAgentModels);
+      bindBackdropDismiss(overlay, closeAgentModels);
+      filterEl.addEventListener('input', () => {
+        agentModelsState.filter = filterEl.value;
+        renderAgentModels(listEl);
+      });
+      filterEl.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') {
+          closeAgentModels();
+        } else if (event.key === 'Enter') {
+          const first = listEl.querySelector('.agent-models-item') as HTMLElement | null;
+          first?.dispatchEvent(new MouseEvent('dblclick'));
+        }
+      });
+      overlay.addEventListener('keydown', (event) => {
+        if ((event as KeyboardEvent).key === 'Escape') closeAgentModels();
+      });
+      document.body.appendChild(overlay);
+      return overlay;
+    };
+
+    const openAgentModels = async (): Promise<void> => {
+      const url = agentUrl?.value.trim() ?? '';
+      if (!url) {
+        setAgentStatus('请先填写接口地址', false);
+        return;
+      }
+      if (!agentModelsOverlay) agentModelsOverlay = buildAgentModelsOverlay();
+      agentModelsOverlay.hidden = false;
+      const listEl = agentModelsOverlay.querySelector('.agent-models-list') as HTMLElement;
+      const filterEl = agentModelsOverlay.querySelector('.agent-models-filter') as HTMLInputElement;
+      filterEl.value = '';
+      agentModelsState.all = [];
+      agentModelsState.filter = '';
+      agentModelsState.hint = '查询中…';
+      renderAgentModels(listEl);
+      filterEl.focus();
+      try {
+        const res = await fetch('api/agent/models', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({ url, apiKey: agentKey?.value.trim() ?? '' }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          models?: string[];
+          error?: string;
+        };
+        if (!res.ok || !data.ok) throw new Error(data.error || `查询失败（HTTP ${res.status}）`);
+        const models = data.models ?? [];
+        agentModelsState.all = models;
+        agentModelsState.hint = models.length ? `共 ${models.length} 个模型，双击填入` : '接口没有返回模型';
+        renderAgentModels(listEl);
+      } catch (e) {
+        agentModelsState.hint = '';
+        agentModelsState.all = [];
+        listEl.innerHTML = '';
+        const li = document.createElement('li');
+        li.className = 'agent-models-empty';
+        li.textContent = e instanceof Error ? e.message : String(e);
+        listEl.appendChild(li);
+      }
+    };
+
+    this.root.querySelector('.settings-agent-models')?.addEventListener('click', () => {
+      void openAgentModels();
+    });
+
+    this.root.querySelector('.settings-agent-save')?.addEventListener('click', async () => {
+      if (!agentUrl || !agentModel) return;
+      const body = {
+        url: agentUrl.value.trim(),
+        model: agentModel.value.trim(),
+        apiKey: agentKey?.value.trim() ?? '',
+        searchEnabled: agentSearch?.checked ?? true,
+        fetchEnabled: agentFetch?.checked ?? true,
+      };
+      setAgentStatus('保存中…', true);
+      try {
+        const res = await fetch('api/agent/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify(body),
+        });
+        const r = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+        if (!res.ok || !r.ok) setAgentStatus(r.error ?? '保存失败', false);
+        else {
+          setAgentStatus('已保存', true);
+          void loadAgentConfig();
+        }
+      } catch (e) {
+        setAgentStatus(`保存失败：${e instanceof Error ? e.message : ''}`, false);
+      }
+    });
+    this.root.querySelector('.settings-agent-test')?.addEventListener('click', async () => {
+      setAgentStatus('测试中…', true);
+      try {
+        const res = await fetch('api/agent/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+        });
+        const r = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          reply?: string;
+          ms?: number;
+          model?: string;
+        };
+        if (r.ok) {
+          setAgentStatus(`连接成功（${r.model ?? ''}${r.ms ? ` · ${r.ms}ms` : ''}${r.reply ? ` · 回复：${r.reply}` : ''}）`, true);
+        } else {
+          setAgentStatus(`连接失败：${r.error ?? '未知错误'}`, false);
+        }
+      } catch (e) {
+        setAgentStatus(`连接失败：${e instanceof Error ? e.message : ''}`, false);
+      }
+    });
 
     openBtn.addEventListener('click', () => {
       this.tabPositionSelect.value = this.state.tabBarPosition;
@@ -589,6 +1018,7 @@ export class App {
       this.syncThemeColorInputs();
       requestAnimationFrame(() => this.syncThemeColorInputs());
       void this.refreshSshProfileList();
+      void loadAgentConfig();
       this.settingsOverlay.hidden = false;
     });
 
@@ -890,16 +1320,19 @@ export class App {
     };
 
     const addItem = (
-      variant: 'local' | 'ssh',
+      variant: 'local' | 'ssh' | 'anchor',
       label: string,
       sub: string,
       onPick: () => void | Promise<boolean | void>,
+      disabled = false,
     ) => {
+      const icon = variant === 'local' ? '⌘' : variant === 'anchor' ? '📡' : '⇄';
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = `pick-target-item pick-target-${variant}`;
+      btn.disabled = disabled;
       btn.innerHTML = `
-        <span class="pick-target-icon" aria-hidden="true">${variant === 'local' ? '⌘' : '⇄'}</span>
+        <span class="pick-target-icon" aria-hidden="true">${icon}</span>
         <span class="pick-target-text">
           <strong>${escapeHtml(label)}</strong>
           <small>${escapeHtml(sub)}</small>
@@ -935,7 +1368,7 @@ export class App {
           this.state.activeTabId = tab.id;
           this.persistState();
           this.renderTabs();
-          this.renderWorkspace();
+          this.renderWorkspace({ focusActivePane: true });
           this.onActiveTabChanged();
         });
       }
@@ -954,6 +1387,34 @@ export class App {
       list.appendChild(hint);
     }
 
+    // 已接入的信标：点一下就在信标机器上开一个命令行标签
+    try {
+      const satState = await satelliteApi.state();
+      const online = satState.satellites.filter((s) => s.connected);
+      if (online.length > 0) {
+        addSection('已接入信标');
+        for (const sat of online) {
+          const sub = sat.shell
+            ? `${sat.os}/${sat.arch} · 命令行`
+            : `${sat.os}/${sat.arch} · 信标程序 ${sat.version} 不支持命令行，请下载新版`;
+          addItem(
+            'anchor',
+            sat.name,
+            sub,
+            () => {
+              this.addTabWithConnection(
+                { kind: 'anchor', satelliteId: sat.id },
+                sat.name,
+              );
+            },
+            !sat.shell,
+          );
+        }
+      }
+    } catch {
+      /* 信标接口不可用（未登录等）：不显示该区块 */
+    }
+
     this.pickOverlay.hidden = false;
   }
 
@@ -963,7 +1424,7 @@ export class App {
     this.state.activeTabId = tab.id;
     this.persistState();
     this.renderTabs();
-    this.renderWorkspace();
+    this.renderWorkspace({ focusActivePane: true });
     this.onActiveTabChanged();
   }
 
@@ -983,6 +1444,12 @@ export class App {
     }
     const paneId = firstPaneId(tab.layout);
     const conn = await this.resolveAttachConnection(paneId);
+    // 信标窗口没有指标采集通道：返回 null，界面显示空指标而不是本机指标
+    if (conn?.kind === 'anchor') {
+      this.metricsSourceTabId = tab.id;
+      this.cachedMetricsConnection = null;
+      return null;
+    }
     this.metricsSourceTabId = tab.id;
     this.cachedMetricsConnection = conn;
     return conn;
@@ -1311,6 +1778,9 @@ export class App {
 
   private persistState(): void {
     if (this.applyingRemote || !this.uiReady) return;
+    // 后台标签页（不可见）不再推送状态：它看到的布局往往已经过时，
+    // 推回去会把其它窗口刚做的改动（比如 Alt+方向键新建的窗口）覆盖掉
+    if (document.visibilityState === 'hidden') return;
     pushState(this.state);
   }
 
@@ -1772,6 +2242,13 @@ export class App {
     if (sessionPwd) this.sshSessionPasswordByPane.set(newPaneId, sessionPwd);
     tab.layout = layout;
     tab.activePaneId = newPaneId;
+    this.layoutGuard = {
+      tabId: tab.id,
+      panes: new Set(collectPaneIds(layout)),
+      removed: new Set(),
+      until: Date.now() + 3000,
+      retried: false,
+    };
     this.persistState();
     this.renderWorkspace({ focusActivePane: true });
   }
@@ -1853,6 +2330,13 @@ export class App {
     if (paneId === tab.activePaneId || !rest.includes(tab.activePaneId)) {
       tab.activePaneId = firstPaneId(tab.layout);
     }
+    this.layoutGuard = {
+      tabId: tab.id,
+      panes: new Set(rest),
+      removed: new Set([paneId]),
+      until: Date.now() + 3000,
+      retried: false,
+    };
     this.persistState();
     this.renderWorkspace({ focusActivePane: true });
   }

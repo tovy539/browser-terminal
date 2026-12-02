@@ -6,6 +6,7 @@ import type { Express, NextFunction, Request, Response } from 'express';
 import { isAuthRequired, verifyToken } from './auth.js';
 import { resolveAuthToken } from './cookies.js';
 import { resolveSpawnSpec, type PaneConnection } from './ssh-spawn.js';
+import { openFileStream, satelliteSupportsFiles } from './satellite.js';
 
 const SESSION_TTL_MS = 30 * 60 * 1000;
 
@@ -89,7 +90,11 @@ export function createUploadSession(
 ): { id: string; dir: string } {
   const remote = connection.kind !== 'local';
   let dir: string;
-  if (remote) {
+  if (connection.kind === 'anchor') {
+    // 信标：保留终端里的原始路径（信标按自己的平台语义拼目标路径）
+    dir = cwd;
+    if (subdir) dir = dir.replace(/[\\/]+$/, '') + '/' + subdir;
+  } else if (remote) {
     const base = cwd.startsWith('/') ? cwd : '/';
     dir = path.posix.resolve(base, subdir || '.');
   } else {
@@ -187,12 +192,15 @@ export function registerUploadRoutes(app: Express): void {
       res.status(422).json({ error: `文件名无效: ${decoded || '(空)'}` });
       return;
     }
-    const target = session.remote
-      ? path.posix.join(session.dir, name)
-      : path.join(session.dir, name);
+    const target =
+      session.connection.kind === 'anchor'
+        ? ''
+        : session.remote
+          ? path.posix.join(session.dir, name)
+          : path.join(session.dir, name);
 
     // 目标目录可能不存在（upload <子目录> 的情况）
-    if (session.remote) {
+    if (session.remote && session.connection.kind !== 'anchor') {
       const made = await runRemote(
         session.connection,
         `mkdir -p ${q(session.dir)}`,
@@ -201,7 +209,8 @@ export function registerUploadRoutes(app: Express): void {
         res.status(500).json({ error: `创建目录失败: ${made.err.trim() || session.dir}` });
         return;
       }
-    } else {
+    } else if (!session.remote) {
+      // 只有本机窗口才在服务端建目录；信标窗口由信标侧 makeParentDirs 负责
       try {
         fs.mkdirSync(session.dir, { recursive: true });
       } catch (e) {
@@ -227,15 +236,73 @@ export function registerUploadRoutes(app: Express): void {
     const fail = (message: string): void => {
       if (finished) return;
       error = message;
-      if (session.remote) {
+      if (session.remote && session.connection.kind !== 'anchor') {
         void runRemote(session.connection, `rm -f ${q(target)}`);
-      } else {
+      } else if (!session.remote) {
         fs.unlink(target, () => {
           /* ignore */
         });
       }
       reply(500, { error: message });
     };
+
+    if (session.connection.kind === 'anchor') {
+      // 信标命令行：通过 WS 文件流把文件写到信标上
+      if (!satelliteSupportsFiles(session.connection.satelliteId)) {
+        reply(502, { error: '信标版本过旧，上传需要 1.2.0+；请在面板重新下载信标程序' });
+        return;
+      }
+      // 立刻暂停请求体：等信标回 file_open_ack 再恢复，
+      // 否则 body 会在 ack 之前流走（'end' 早于监听器挂上，永远收不到结束）
+      req.pause();
+      let handle: ReturnType<typeof openFileStream> | null = null;
+      const failAnchor = (message: string): void => {
+        if (finished) return;
+        error = message;
+        handle?.abort();
+        reply(500, { error: message });
+      };
+      try {
+        handle = openFileStream(session.connection.satelliteId, {
+          mode: 'write',
+          dir: session.dir,
+          name,
+        });
+      } catch (e) {
+        req.resume();
+        reply(500, { error: e instanceof Error ? e.message : '信标不在线' });
+        return;
+      }
+      session.abort = () => {
+        handle?.abort();
+        req.unpipe?.();
+        req.destroy();
+        reply(410, { error: '上传已取消' });
+      };
+      handle.onAck((info) => {
+        if (finished) return;
+        if (!info.ok) {
+          failAnchor(info.error ?? '信标打开文件失败');
+          return;
+        }
+        req.on('data', (chunk: Buffer) => {
+          written += chunk.byteLength;
+          handle?.write(chunk);
+        });
+        req.on('end', () => handle?.finish());
+        req.resume();
+        // 极端情况：body 早已被读进内部缓冲并结束
+        if (req.readableEnded) handle?.finish();
+      });
+      handle.onWritten((bytes) => {
+        session.files.push(name);
+        session.bytes += bytes;
+        reply(200, { ok: true, name, size: bytes });
+      });
+      handle.onError((message) => failAnchor(message));
+      req.pause?.();
+      return;
+    }
 
     if (session.remote) {
       const spec = resolveSpawnSpec(session.connection, {

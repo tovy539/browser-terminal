@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vidcat — 把视频逐帧编码成 SIXEL 刷进终端（不需要叠加层，走 @xterm/addon-image）。
+# bt_vidcat — 把视频逐帧编码成 SIXEL 刷进终端（不需要叠加层，走 @xterm/addon-image）。
 #
 # 与 vidopen 的区别：
 #   termvid  叠加一个真正的 <video>，有声音/进度条/全屏，靠浏览器解码（推荐）
@@ -9,11 +9,11 @@
 # 不用等整段抽完（1080p 视频抽 3000 帧要两分多钟，等完再放是不可接受的）。
 #
 # 用法：
-#   vidcat demo.mp4                    # 前 5 秒、10fps、自动按终端像素尺寸缩放
-#   vidcat --full --fps 8 demo.mp4     # 整段播放（自己想清楚，很慢）
-#   vidcat --start 60 --duration 10 demo.mp4
-#   vidcat --cols 80 demo.mp4          # 宽 80 列
-#   vidcat --text demo.mp4             # 字符画模式（chafa），不支持 sixel 的终端也能看
+#   bt_vidcat demo.mp4                    # 前 5 秒、10fps、自动按终端像素尺寸缩放
+#   bt_vidcat --full --fps 8 demo.mp4     # 整段播放（自己想清楚，很慢）
+#   bt_vidcat --start 60 --duration 10 demo.mp4
+#   bt_vidcat --cols 80 demo.mp4          # 宽 80 列
+#   bt_vidcat --text demo.mp4             # 字符画模式（chafa），不支持 sixel 的终端也能看
 set -euo pipefail
 
 FPS=10
@@ -55,7 +55,7 @@ FFMPEG_PID=""
 
 usage() {
   cat <<'EOF'
-用法: vidcat [选项] <视频文件>
+用法: bt_vidcat [选项] <视频文件>
 
   --fps N        帧率（默认 10）
   --duration S   只播 S 秒（默认 0 = 整段实时播放；Ctrl+C 可随时停）
@@ -112,7 +112,7 @@ while [[ $# -gt 0 ]]; do
     --fullscreen) INLINE=0; USE_ALT=1; SIXEL_NOSCROLL=1; shift ;;
     --no-alt) INLINE=0; USE_ALT=0; SIXEL_NOSCROLL=1; shift ;;
     -h|--help) usage; exit 0 ;;
-    -*) echo "vidcat: 未知参数: $1" >&2; usage >&2; exit 2 ;;
+    -*) echo "bt_vidcat: 未知参数: $1" >&2; usage >&2; exit 2 ;;
     *) INPUT="$1"; shift ;;
   esac
 done
@@ -122,18 +122,18 @@ if [[ -z "${INPUT:-}" ]]; then
   exit 2
 fi
 if [[ ! -f "$INPUT" ]]; then
-  echo "vidcat: 找不到文件: $INPUT" >&2
+  echo "bt_vidcat: 找不到文件: $INPUT" >&2
   exit 1
 fi
 if ! command -v ffmpeg >/dev/null 2>&1; then
-  echo "vidcat: 需要 ffmpeg（apt install ffmpeg）" >&2
+  echo "bt_vidcat: 需要 ffmpeg（apt install ffmpeg）" >&2
   exit 1
 fi
 if (( TEXT_MODE )); then
-  command -v chafa >/dev/null 2>&1 || { echo "vidcat: --text 模式需要 chafa" >&2; exit 1; }
+  command -v chafa >/dev/null 2>&1 || { echo "bt_vidcat: --text 模式需要 chafa" >&2; exit 1; }
 else
   command -v img2sixel >/dev/null 2>&1 || {
-    echo "vidcat: 需要 img2sixel（apt install libsixel-bin），或用 --text" >&2
+    echo "bt_vidcat: 需要 img2sixel（apt install libsixel-bin），或用 --text" >&2
     exit 1
   }
 fi
@@ -341,7 +341,7 @@ if (( PROXY_REQ )); then
     (( UNLIMITED == 0 )) && PROXY_ARGS+=(-t "$DURATION")
     PROXY_ARGS+=(-vf "fps=${FPS},scale=${PROXY_W}:-2" -c:v libx264 -preset ultrafast -crf 28 -an "$PROXY_FILE")
     if ! ffmpeg "${PROXY_ARGS[@]}"; then
-      echo "vidcat: 代理生成失败，改用直读源文件" >&2
+      echo "bt_vidcat: 代理生成失败，改用直读源文件" >&2
       rm -f "$PROXY_FILE"
     fi
   fi
@@ -380,7 +380,7 @@ if (( TEXT_MODE == 0 )); then
   (( DITHER )) && DITHER_TEXT="/抖动（img2sixel 默认）"
   ENCODE_TEXT="，${COLORS} 色${DITHER_TEXT}，预算 ${BUDGET_KB}KB/s"
 fi
-printf 'vidcat: %s @ %s fps，输出 %s%s，边抽边播（Ctrl+C 退出）\n' \
+printf 'bt_vidcat: %s @ %s fps，输出 %s%s，边抽边播（Ctrl+C 退出）\n' \
   "$DURATION_TEXT" "$FPS" "$SIZE_TEXT" "$ENCODE_TEXT"
 
 FFMPEG_ARGS=(-v error -nostdin -y)
@@ -570,7 +570,7 @@ play_once() {
 
 if ! play_once; then
   printf '\033[?80l\033[?25h\033[?1049l'
-  echo "vidcat: 没有抽到任何帧，看看 ffmpeg 的报错：" >&2
+  echo "bt_vidcat: 没有抽到任何帧，看看 ffmpeg 的报错：" >&2
   sed -n '1,5p' "$TMPDIR_FRAMES/ffmpeg.log" >&2 || true
   exit 1
 fi

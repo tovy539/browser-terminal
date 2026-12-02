@@ -10,6 +10,15 @@
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
+    <!-- 启动页：等界面与数据都就绪后再切到主界面 -->
+    <div id="boot-splash" class="boot-splash">
+      <div class="boot-splash-inner">
+        <div class="boot-splash-mark">BT</div>
+        <div class="boot-splash-title">Browser Terminal</div>
+        <div class="boot-splash-sub">正在加载…</div>
+        <div class="boot-splash-bar"><span class="boot-splash-bar-fill"></span></div>
+      </div>
+    </div>
     <div id="app"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

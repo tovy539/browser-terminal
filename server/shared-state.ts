@@ -65,6 +65,13 @@ function isLayoutNode(v: unknown): v is LayoutNode {
     if (typeof conn !== 'object') return false;
     const c = conn as Record<string, unknown>;
     if (c.kind === 'local') return true;
+    if (
+      c.kind === 'anchor' &&
+      typeof c.satelliteId === 'string' &&
+      c.satelliteId.length > 0
+    ) {
+      return true;
+    }
     return (
       c.kind === 'ssh' &&
       typeof c.profileId === 'string' &&

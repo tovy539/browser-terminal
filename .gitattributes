@@ -1,0 +1,17 @@
+* text=auto eol=lf
+
+# 图片按二进制处理，避免被换行符转换破坏
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+
+# Windows 脚本保持 CRLF
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# Shell 脚本保持 LF
+*.sh text eol=lf

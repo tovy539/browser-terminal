@@ -20,6 +20,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import {
   attachPane,
   cleanupPanes,
+  closeAllPanes,
   detachPane,
   detachWsFromAllPanes,
   retrimAllPaneScrollbacks,
@@ -27,6 +28,7 @@ import {
   writeInput,
 } from './pty-manager.js';
 import { setTerminalScrollbackLines } from './scrollback-config.js';
+import { stopPulseDaemon } from './browser-audio.js';
 import { registerHostMetricsRoutes } from './host-metrics-routes.js';
 import { registerSshRoutes } from './ssh-routes.js';
 import type { PaneConnection } from './ssh-spawn.js';
@@ -38,6 +40,7 @@ import {
 import { registerVideoRoutes } from './video-routes.js';
 import { registerDownloadRoutes } from './download-routes.js';
 import { registerUploadRoutes } from './upload-routes.js';
+import { registerFileTransferRoutes } from './file-transfer-routes.js';
 import { registerServerFileDownload } from './download-routes.js';
 import { startSessionAudio, stopSessionAudio } from './browser-audio.js';
 import {
@@ -55,6 +58,13 @@ import {
 } from './headless-browser.js';
 import { registerCodeServerRoutes } from './code-server-routes.js';
 import { registerProxyRoutes } from './proxy-routes.js';
+import { registerCronRoutes } from './cron-routes.js';
+import { registerProcessRoutes } from './process-routes.js';
+import { registerBrowserRoutes } from './browser-routes.js';
+import { registerSatelliteRoutes } from './satellite-routes.js';
+import { handleAgentUpgrade, registerAgentRoutes } from './agent-routes.js';
+import { addViewer, cleanupOrphanMappings, handleSatelliteUpgrade, restoreMappings } from './satellite.js';
+import { startCronScheduler } from './cron.js';
 import { configurePaneCli } from './pty-manager.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -191,9 +201,17 @@ app.post('/api/logout', (_req, res) => {
 registerSshRoutes(app);
 registerHostMetricsRoutes(app);
 registerServiceManagerRoutes(app);
+registerCronRoutes(app);
+registerProcessRoutes(app);
+registerBrowserRoutes(app);
+registerSatelliteRoutes(app);
+cleanupOrphanMappings();
+restoreMappings();
 registerVideoRoutes(app);
 registerDownloadRoutes(app);
 registerUploadRoutes(app);
+registerFileTransferRoutes(app);
+registerAgentRoutes(app);
 
 const httpServer: Server = httpsEnabled
   ? createHttpsServer(loadTlsOptions(), app)
@@ -207,12 +225,21 @@ configurePaneCli(`${httpsEnabled ? 'https' : 'http'}://127.0.0.1:${PORT}`);
 
 if (isProd) {
   const clientDir = path.join(__dirname, '../dist/client');
-  app.use(express.static(clientDir));
+  // 资源文件带内容 hash：可长缓存；index.html 每次都要重新校验，前端更新即时生效
+  app.use(
+    express.static(clientDir, {
+      setHeaders(res, filePath) {
+        if (filePath.endsWith('.html')) res.setHeader('Cache-Control', 'no-cache');
+      },
+    }),
+  );
   // 独立的无头浏览器页面（新窗口打开）
   app.get('/browser', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-cache');
     res.sendFile(path.join(clientDir, 'browser.html'));
   });
   app.get('*', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-cache');
     res.sendFile(path.join(clientDir, 'index.html'));
   });
 }
@@ -226,6 +253,14 @@ const wss = new WebSocketServer({
 
 httpServer.on('upgrade', (req, socket, head) => {
   const pathname = (req.url ?? '').split('?')[0];
+  if (pathname === '/ws/satellite') {
+    handleSatelliteUpgrade(req, socket, head);
+    return;
+  }
+  if (pathname === '/ws/agent') {
+    handleAgentUpgrade(req, socket, head);
+    return;
+  }
   if (pathname !== '/ws') return; // 其它路径（/code/*）留给 code-server 代理处理
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
 });
@@ -237,6 +272,7 @@ wss.on('connection', (ws, req) => {
 
   const onAuthed = (): void => {
     syncClients.add(ws);
+    addViewer(ws);
     sendState(ws);
   };
 
@@ -293,6 +329,10 @@ wss.on('connection', (ws, req) => {
     switch (msg.type) {
       case 'auth':
         return;
+      case 'ping': {
+        if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'pong' }));
+        break;
+      }
       case 'push_state': {
         if (msg.baseRevision == null) {
           sendState(ws);
@@ -494,7 +534,26 @@ wss.on('connection', (ws, req) => {
     }
   });
 
+  // 心跳：长时间空闲后 NAT/代理可能悄悄断链，靠 ping/pong 发现并让客户端重连
+  let alive = true;
+  const heartbeat = setInterval(() => {
+    if (!alive) {
+      ws.terminate();
+      return;
+    }
+    alive = false;
+    try {
+      ws.ping();
+    } catch {
+      /* ignore */
+    }
+  }, 25_000);
+  ws.on('pong', () => {
+    alive = true;
+  });
+
   ws.on('close', () => {
+    clearInterval(heartbeat);
     syncClients.delete(ws);
     for (const id of ownedBrowsers) detachBrowserClient(id);
     ownedBrowsers.clear();
@@ -504,6 +563,22 @@ wss.on('connection', (ws, req) => {
     boundSessions.clear();
     detachWsFromAllPanes(ws);
   });
+});
+
+// 端口被占用时给一句人话，而不是把 EADDRINUSE 的栈糊在日志里
+httpServer.on('error', (err: NodeJS.ErrnoException) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(
+      `[启动失败] 端口 ${PORT} 已被占用（${HOST}）。` +
+        `先停掉占用它的进程，或换端口启动：PORT=xxxx ./run.sh start`,
+    );
+    console.error('  查看占用者：ss -ltnp | grep ' + PORT);
+  } else if (err.code === 'EACCES') {
+    console.error(`[启动失败] 没有权限监听 ${HOST}:${PORT}（1024 以下端口需要 root 或 CAP_NET_BIND_SERVICE）`);
+  } else {
+    console.error('[启动失败]', err);
+  }
+  process.exit(1);
 });
 
 httpServer.listen(PORT, HOST, () => {
@@ -537,3 +612,19 @@ void bootstrapServiceManager()
   .catch((err) => {
     console.error('[Service Manager] 嵌入初始化失败:', err);
   });
+
+// 定时任务调度：独立于服务管理，随进程启动
+startCronScheduler();
+
+// 退出前把各窗口的 shell 一起带走，否则它们会变成孤儿进程（父进程死掉、shell 还挂着）
+for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(sig, () => {
+    closeAllPanes();
+    stopPulseDaemon();
+    process.exit(0);
+  });
+}
+process.on('exit', () => {
+  closeAllPanes();
+  stopPulseDaemon();
+});

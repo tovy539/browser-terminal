@@ -1,20 +1,32 @@
-#!/usr/bin/env bash
-# download <文件|目录>... —— 把文件通过浏览器下载下来（本机 / SSH 窗口都支持）
+#!/bin/sh
+# bt_download <文件|目录>... —— 把文件通过浏览器下载下来（本机 / SSH / 信标窗口都支持）
 #
 # 用法：
-#   download a.tar.gz
-#   download some-dir/                # 目录会打包成 tar.gz
-#   download a.log b.csv              # 多个文件会打包成 tar.gz
+#   bt_download a.tar.gz
+#   bt_download some-dir/                # 目录会打包成 tar.gz
+#   bt_download a.log b.csv              # 多个文件会打包成 tar.gz
 #
 # 原理：向终端输出 OSC 1339 控制序列（base64 JSON），浏览器端终端解析后带登录态
 # 调用 /api/dl/prepare，服务端按窗口类型取文件（本机直接读，SSH 窗口用 ssh 把远端
 # 文件 / `tar -czf -` 的打包流回传）。下载期间浏览器会把进度写回本进程的 stdin，
 # 因此命令会一直等到下载结束才退出，并显示进度。
+#
+# 只用 POSIX sh 语法（无 bash 数组 / 无 ${x//} / 无 read -s），
+# dash、busybox ash 等最基础的 shell 也能跑。
 set -u
 
+# 进度行以 CRLF 结束（Windows 控制台行输入只认 CR），去掉尾部 CR
+cr=$(printf '\r')
+
+# 老 shell 的 read 不支持 -t（超时）；探测一下，支持才用超时读，否则退化成阻塞读
+have_read_t=0
+if read -t 0 _probe < /dev/null 2>/dev/null; then
+  have_read_t=1
+fi
+
 usage() {
-  echo "用法: download <文件|目录>..." >&2
-  echo "      单个文件直接下载；目录或多个文件会打包成 tar.gz；本机/SSH 窗口都支持" >&2
+  echo "用法: bt_download <文件|目录>..." >&2
+  echo "      单个文件直接下载；目录或多个文件会打包成 tar.gz；本机/SSH/信标窗口都支持" >&2
 }
 
 if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
@@ -23,29 +35,13 @@ if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
 fi
 
 if [ -z "${BT_PANE_ID:-}" ]; then
-  echo "download: 当前窗口没有凭据。" >&2
-  echo "          download 需要在浏览器终端窗口里运行（本机或 SSH 窗口都支持）。" >&2
+  echo "bt_download: 当前窗口没有凭据。" >&2
+  echo "          bt_download 需要在浏览器终端窗口里运行（本机、SSH 或信标窗口都支持）。" >&2
   exit 1
 fi
 
-paths=()
-for p in "$@"; do
-  case "$p" in
-    "~") p=$HOME ;;
-    "~/"*) p="$HOME/${p#'~/'}" ;;
-  esac
-  if [ ! -e "$p" ]; then
-    echo "download: 不存在: $p" >&2
-    exit 1
-  fi
-  paths+=("$p")
-done
-
 json_escape() {
-  local s=$1
-  s=${s//\\/\\\\}
-  s=${s//\"/\\\"}
-  printf '%s' "$s"
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\\"/g'
 }
 
 human() {
@@ -58,18 +54,49 @@ human() {
   }' 2>/dev/null || printf '%s B' "$1"
 }
 
-req_id="$$-$(date +%s 2>/dev/null || echo 0)"
+# 解析成绝对路径：信标窗口由信标侧按本机路径语义处理
+abs_path() {
+  p="$1"
+  case "$p" in
+    "~") p=$HOME ;;
+    "~/"*) p="$HOME/${p#'~/'}" ;;
+  esac
+  if [ ! -e "$p" ]; then
+    echo "bt_download: 不存在: $p" >&2
+    return 1
+  fi
+  if [ -d "$p" ]; then
+    abs=$(cd "$p" 2>/dev/null && pwd) || abs=$p
+  else
+    abs=$(cd "$(dirname "$p")" 2>/dev/null && pwd)/$(basename "$p")
+  fi
+  printf '%s' "$abs"
+}
 
 json_paths=""
-for p in "${paths[@]}"; do
-  esc=$(json_escape "$p")
+first=1
+for p in "$@"; do
+  abs=$(abs_path "$p") || exit 1
+  esc=$(json_escape "$abs")
   json_paths="${json_paths:+$json_paths,}\"$esc\""
+  # 第一个是目录就要打包（多个文件下面统一置 pack）
+  if [ "$first" = 1 ] && [ -d "$abs" ]; then
+    pack=1
+    first=0
+  fi
 done
-json=$(printf '{"reqId":"%s","cwd":"%s","paths":[%s]}' \
-  "$req_id" "$(json_escape "$(pwd)")" "$json_paths")
+
+# 目录或多个文件需要打包（信标窗口会用 tar 打包后流回）
+if [ $# -gt 1 ]; then pack=1; fi
+pack=${pack:-false}
+
+req_id="$$-$(date +%s 2>/dev/null || echo 0)"
+
+json=$(printf '{"reqId":"%s","cwd":"%s","paths":[%s],"pack":%s}' \
+  "$req_id" "$(json_escape "$(pwd)")" "$json_paths" "$pack")
 payload=$(printf '%s' "$json" | base64 2>/dev/null | tr -d '\r\n')
 if [ -z "$payload" ]; then
-  echo "download: 系统缺少 base64，无法发起下载" >&2
+  echo "bt_download: 系统缺少 base64，无法发起下载" >&2
   exit 1
 fi
 
@@ -97,8 +124,8 @@ on_int() {
 trap on_int INT
 
 started=$(date +%s 2>/dev/null || echo 0)
-target=$(printf '%s ' "${paths[@]}")
-printf 'download: 开始下载 %s\n' "$target"
+target=$(printf '%s ' "$@")
+printf 'bt_download: 开始下载 %s\n' "$target"
 printf '\r\033[K等待浏览器…'
 
 deadline=$(( ${started:-0} + 900 ))
@@ -110,18 +137,22 @@ last_shown=""
 last_bytes=0
 
 while :; do
-  now=$(date +%s 2>/dev/null || echo 0)
-  if [ "${now:-0}" -ge "$deadline" ]; then
-    printf '\r\033[K'
-    echo "download: 超时（15 分钟没有完成）" >&2
-    exit 1
-  fi
   if [ "$cancelled" = "1" ]; then
     break
   fi
-  if ! IFS= read -r -s -t 2 line; then
-    continue
+  if [ "$have_read_t" = 1 ]; then
+    IFS= read -r -t 2 line || continue
+    now=$(date +%s 2>/dev/null || echo 0)
+    if [ "${now:-0}" -ge "$deadline" ]; then
+      printf '\r\033[K'
+      echo "bt_download: 超时（15 分钟没有完成）" >&2
+      exit 1
+    fi
+  else
+    # 没有超时读的老 shell：阻塞等浏览器写回的下一行（进度是浏览器主动推送的）
+    IFS= read -r line
   fi
+  line=${line%"$cr"}
   case "$line" in
     "$req_id|"*) ;;
     *) continue ;;
@@ -164,19 +195,19 @@ while :; do
 done
 
 # 清掉可能残留的进度行，避免被 shell 当命令执行
-while IFS= read -r -t 0.2 _ 2>/dev/null; do :; done
+if [ "$have_read_t" = 1 ]; then
+  while IFS= read -r -t 0.2 _ 2>/dev/null; do :; done
+fi
 
 printf '\r\033[K'
 if [ "$cancelled" = "1" ] || [ "$done_state" = "cancelled" ]; then
-  # 清掉可能残留的进度行再退出，避免被 shell 当命令
-  while IFS= read -r -t 0.2 _ 2>/dev/null; do :; done
-  printf '\033[33mdownload: 已取消\033[0m  （已下载 %s）\n' "$(human "$last_bytes")"
+  printf '\033[33mbt_download: 已取消\033[0m  （已下载 %s）\n' "$(human "$last_bytes")"
   exit 130
 fi
 elapsed=$(( $(date +%s 2>/dev/null || echo 0) - started ))
 if [ "$done_state" = "done" ]; then
-  printf '\033[32mdownload: 完成\033[0m  %s（用时 %ss）\n' "$(human "$final_bytes")" "$elapsed"
+  printf '\033[32mbt_download: 完成\033[0m  %s（用时 %ss）\n' "$(human "$final_bytes")" "$elapsed"
   exit 0
 fi
-printf '\033[31mdownload: 失败\033[0m  %s\n' "${final_msg:-下载失败}" >&2
+printf '\033[31mbt_download: 失败\033[0m  %s\n' "${final_msg:-下载失败}" >&2
 exit 1

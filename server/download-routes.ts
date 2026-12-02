@@ -14,6 +14,7 @@ import {
 } from './pty-manager.js';
 import { abortUploadByReqId, createUploadSession } from './upload-routes.js';
 import { resolveSpawnSpec, type PaneConnection } from './ssh-spawn.js';
+import { openFileStream, satelliteSupportsFiles } from './satellite.js';
 
 const SESSION_TTL_MS = 30 * 60 * 1000;
 const PROBE_TIMEOUT_MS = 25_000;
@@ -21,7 +22,9 @@ const PROBE_TIMEOUT_MS = 25_000;
 type Source =
   | { kind: 'file'; filePath: string; temp?: boolean }
   | { kind: 'remote-file'; connection: PaneConnection; remotePath: string }
-  | { kind: 'remote-tar'; connection: PaneConnection; root: string; names: string[] };
+  | { kind: 'remote-tar'; connection: PaneConnection; root: string; names: string[] }
+  | { kind: 'anchor-file'; connection: Extract<PaneConnection, { kind: 'anchor' }>; remotePath: string }
+  | { kind: 'anchor-tar'; connection: Extract<PaneConnection, { kind: 'anchor' }>; paths: string[] };
 
 interface DownloadSession {
   source: Source;
@@ -151,11 +154,12 @@ function stamp(): string {
   return new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 }
 
-/** 根据窗口连接类型（本机/SSH）解析路径并准备下载源 */
+/** 根据窗口连接类型（本机/SSH/信标）解析路径并准备下载源 */
 async function prepareDownload(
   connection: PaneConnection,
   rawCwd: string,
   rawPaths: string[],
+  forcePack = false,
 ): Promise<{ ok: true; data: Prepared } | { ok: false; status: number; error: string }> {
   if (connection.kind === 'local') {
     const cwd = rawCwd.startsWith('/') ? rawCwd : '';
@@ -191,6 +195,40 @@ async function prepareDownload(
     } catch (e) {
       return { ok: false, status: 500, error: e instanceof Error ? e.message : '打包失败' };
     }
+  }
+
+  // 信标命令行：脚本已把路径解析成绝对路径，文件/打包由信标侧执行
+  if (connection.kind === 'anchor') {
+    if (!satelliteSupportsFiles(connection.satelliteId)) {
+      return {
+        ok: false,
+        status: 502,
+        error: '信标版本过旧，下载需要 1.2.0+；请在面板重新下载信标程序',
+      };
+    }
+    const absPaths = rawPaths.map((p) => {
+      if (p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p)) return p;
+      return path.posix.normalize(`${rawCwd.replace(/\/+$/, '')}/${p}`);
+    });
+    const pack = forcePack || absPaths.length > 1;
+    if (!pack) {
+      return {
+        ok: true,
+        data: {
+          source: { kind: 'anchor-file', connection, remotePath: absPaths[0] },
+          label: baseName(absPaths[0]),
+          size: null,
+        },
+      };
+    }
+    return {
+      ok: true,
+      data: {
+        source: { kind: 'anchor-tar', connection, paths: absPaths },
+        label: `download-${stamp()}.tar.gz`,
+        size: null,
+      },
+    };
   }
 
   // 远端（SSH 窗口）：路径相对远端当前目录；先用一条远端脚本探测
@@ -293,12 +331,23 @@ function cancelByReqId(reqId: string): boolean {
   return true;
 }
 
-function readRequest(body: Record<string, unknown>): { cwd: string; paths: string[] } {
+function readRequest(body: Record<string, unknown>): {
+  cwd: string;
+  paths: string[];
+  pack: boolean;
+} {
   const cwd = typeof body.cwd === 'string' ? body.cwd.trim() : '';
   const paths = Array.isArray(body.paths)
     ? body.paths.filter((p): p is string => typeof p === 'string' && p.length > 0)
     : [];
-  return { cwd, paths };
+  const pack = body.pack === true;
+  return { cwd, paths, pack };
+}
+
+/** 取路径的最后一段（兼容 POSIX 与 Windows 分隔符） */
+function baseName(p: string): string {
+  const parts = p.split(/[\\/]/);
+  return parts[parts.length - 1] || p;
 }
 
 /** 终端里的 download 命令（OSC 1339）：只把结果回给"刚敲键盘的那个客户端"，
@@ -320,6 +369,7 @@ async function handleDownloadOsc(info: DownloadRequestInfo, payload: string): Pr
     cancel?: unknown;
     action?: unknown;
     subdir?: unknown;
+    pack?: unknown;
   };
   try {
     req = JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as typeof req;
@@ -338,6 +388,7 @@ async function handleDownloadOsc(info: DownloadRequestInfo, payload: string): Pr
     ? req.paths.filter((p): p is string => typeof p === 'string' && p.length > 0)
     : [];
   const reqId = typeof req.reqId === 'string' ? req.reqId : '';
+  const pack = req.pack === true;
   if (req.action === 'upload') {
     // 上传：建会话，让该客户端弹文件选择框
     const subdir = typeof req.subdir === 'string' ? req.subdir : '';
@@ -355,7 +406,7 @@ async function handleDownloadOsc(info: DownloadRequestInfo, payload: string): Pr
     send({ type: 'download_error', sessionId: info.sessionId, error: '没有指定文件', reqId });
     return;
   }
-  const prepared = await prepareDownload(info.connection, cwd, paths);
+  const prepared = await prepareDownload(info.connection, cwd, paths, pack);
   if (cancelledReqIds.delete(reqId)) {
     // 准备期间用户已经 Ctrl+C，丢弃这次下载
     if (prepared.ok) cleanTemp(prepared.data.source);
@@ -390,12 +441,12 @@ export function registerDownloadRoutes(app: Express): void {
       res.status(404).json({ error: '窗口不存在或已断开' });
       return;
     }
-    const { cwd, paths } = readRequest(body);
+    const { cwd, paths, pack } = readRequest(body);
     if (paths.length === 0) {
       res.status(400).json({ error: '缺少要下载的文件' });
       return;
     }
-    const prepared = await prepareDownload(info.connection, cwd, paths);
+    const prepared = await prepareDownload(info.connection, cwd, paths, pack);
     if (!prepared.ok) {
       res.status(prepared.status).json({ error: prepared.error });
       return;
@@ -413,12 +464,12 @@ export function registerDownloadRoutes(app: Express): void {
       return;
     }
     const info = paneCliInfo(pane)!;
-    const { cwd, paths } = readRequest(body);
+    const { cwd, paths, pack } = readRequest(body);
     if (paths.length === 0) {
       res.status(400).json({ error: '缺少要下载的文件' });
       return;
     }
-    const prepared = await prepareDownload(info.connection, cwd, paths);
+    const prepared = await prepareDownload(info.connection, cwd, paths, pack);
     if (!prepared.ok) {
       res.status(prepared.status).json({ error: prepared.error });
       return;
@@ -434,6 +485,21 @@ export function registerDownloadRoutes(app: Express): void {
   });
 
   // 下载进度（终端里的 download 命令轮询用）
+  app.post('/api/dl/:id/cancel', requireAuth, (req: Request, res: Response) => {
+    const session = sessions.get(req.params.id);
+    if (!session) {
+      res.status(404).json({ error: '下载已结束' });
+      return;
+    }
+    session.state = 'cancelled';
+    try {
+      session.abort?.();
+    } catch {
+      /* ignore */
+    }
+    res.json({ ok: true });
+  });
+
   app.get('/api/dl/:id/status', requireAuth, (req: Request, res: Response) => {
     const session = sessions.get(req.params.id);
     if (!session) {
@@ -496,6 +562,91 @@ export function registerDownloadRoutes(app: Express): void {
         setTimeout(() => sessions.delete(req.params.id), 60_000);
       });
       stream.pipe(res);
+      return;
+    }
+
+    // 信标命令行：通过 WS 文件流把信标上的文件 / tar 包流回来
+    if (source.kind === 'anchor-file' || source.kind === 'anchor-tar') {
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', disposition(session.label));
+      res.setHeader('Cache-Control', 'no-store');
+      let stream: ReturnType<typeof openFileStream>;
+      try {
+        stream = openFileStream(source.connection.satelliteId, {
+          mode: source.kind === 'anchor-file' ? 'read' : 'read_tar',
+          path: source.kind === 'anchor-file' ? source.remotePath : undefined,
+          paths: source.kind === 'anchor-tar' ? source.paths : undefined,
+        });
+      } catch (e) {
+        sessions.delete(req.params.id);
+        res.status(502).type('text/plain').send(e instanceof Error ? e.message : '信标不在线');
+        return;
+      }
+      const finish = (): void => {
+        if (session.reqId) byReqId.delete(session.reqId);
+        setTimeout(() => sessions.delete(req.params.id), 60_000);
+      };
+      let paused = false;
+      let ended = false;
+      let queue: Buffer[] = [];
+      // 背压时先排队；数据发完（ended）且队列清空后才真正 res.end()，
+      // 否则末尾几块会被丢掉（tar.gz 解压报 unexpected end of file）
+      const maybeEnd = (): void => {
+        if (ended && !paused && queue.length === 0) res.end();
+      };
+      const pump = (chunk: Buffer): void => {
+        session.bytes += chunk.byteLength;
+        if (paused) {
+          queue.push(chunk);
+          return;
+        }
+        if (!res.write(chunk)) {
+          paused = true;
+          res.once('drain', () => {
+            paused = false;
+            const pending = queue;
+            queue = [];
+            for (const item of pending) pump(item);
+            maybeEnd();
+          });
+        }
+      };
+      stream.onAck((info) => {
+        if (!info.ok) {
+          session.state = 'error';
+          session.error = info.error ?? '信标读取文件失败';
+          if (!res.headersSent) res.status(502).type('text/plain').send(session.error);
+          else res.destroy();
+          return;
+        }
+        if (typeof info.size === 'number' && info.size > 0) {
+          session.size = info.size;
+          res.setHeader('Content-Length', String(info.size));
+        }
+      });
+      stream.onData(pump);
+      stream.onEnd(() => {
+        session.state = 'done';
+        ended = true;
+        maybeEnd();
+      });
+      stream.onError((message) => {
+        session.state = 'error';
+        session.error = message;
+        if (!res.headersSent) res.status(502).type('text/plain').send(message);
+        else res.destroy();
+      });
+      session.abort = () => {
+        stream.abort();
+        res.destroy();
+      };
+      res.on('close', () => {
+        if (session.state === 'streaming') {
+          session.state = 'error';
+          stream.abort();
+        }
+        finish();
+      });
       return;
     }
 

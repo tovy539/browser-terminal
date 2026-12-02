@@ -79,11 +79,13 @@ function requireAuth(req: Request, res: Response, next: NextFunction): void {
 
 function targetKey(connection: PaneConnection | undefined): string {
   if (!connection || connection.kind === 'local') return 'local';
+  if (connection.kind === 'anchor') return `beacon-${connection.satelliteId}`;
   return `ssh-${connection.profileId}`;
 }
 
 function targetLabel(connection: PaneConnection | undefined): string {
   if (!connection || connection.kind === 'local') return '本机';
+  if (connection.kind === 'anchor') return '信标';
   const profile = getSshProfile(connection.profileId);
   return profile ? profile.name : 'SSH';
 }

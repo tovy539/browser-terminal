@@ -1,5 +1,6 @@
 import { ICONS } from './icons';
 import { bindBackdropDismiss } from './modal-backdrop';
+import { confirmAction } from './confirm-dialog';
 import { proxyApi, type ProxyEntry } from './proxy-api';
 
 function escapeHtml(s: string): string {
@@ -8,6 +9,20 @@ function escapeHtml(s: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+/** 归一化路径输入：'' / '/' → '/'；其它去掉尾部斜杠并要求以 / 开头 */
+function normalizePathInput(raw: string): string {
+  const v = raw.trim();
+  if (!v || v === '/') return '/';
+  return (v.startsWith('/') ? v : `/${v}`).replace(/\/+$/, '') || '/';
+}
+
+function pathInputError(v: string): string | null {
+  if (v.includes('..') || v.includes('?') || v.includes('#')) {
+    return '路径不能包含 .. ? #';
+  }
+  return null;
 }
 
 /** 目标地址展示：默认端口（http 80 / https 443）不显示 */
@@ -26,7 +41,13 @@ function formatTarget(
 }
 
 function targetText(entry: ProxyEntry): string {
-  return formatTarget(entry.scheme, entry.host, entry.port, entry.openPath ?? '');
+  return formatTarget(entry.scheme, entry.host, entry.port);
+}
+
+/** 默认路径的展示/访问段：'' → '/'，'/admin' → '/admin' */
+function defaultOpenSegment(entry: ProxyEntry): string {
+  const dp = entry.defaultPath || '/';
+  return dp === '/' ? '/' : dp;
 }
 
 /** 应用可能挂在 /myterminal/ 之类的子路径下：按当前页面基准地址解析 */
@@ -35,11 +56,17 @@ function baseUrl(): string {
 }
 
 function proxyUrl(entry: ProxyEntry): string {
-  const openPath = (entry.openPath ?? '').replace(/^\/+/, '');
-  // 配了「打开路径」时直接打开该页面（不带尾斜杠，避免应用按目录拼 API 出错）
-  return openPath
-    ? new URL(`svc/${entry.slug}/${openPath}`, baseUrl()).toString()
+  const dp = entry.defaultPath || '/';
+  const open = dp === '/' ? '' : dp.replace(/^\/+/, '');
+  // 默认路径即「打开」按钮的跳转目标
+  return open
+    ? new URL(`svc/${entry.slug}/${open}`, baseUrl()).toString()
     : new URL(`svc/${entry.slug}/`, baseUrl()).toString();
+}
+
+interface PathDraft {
+  path: string;
+  requireAuth: boolean;
 }
 
 export class ProxyUi {
@@ -131,10 +158,10 @@ export class ProxyUi {
             <div class="sm-row-title">
               <strong>${escapeHtml(entry.name)}</strong>
             </div>
-            <div class="sm-row-desc proxy-row-desc">/svc/${escapeHtml(entry.slug)}${entry.openPath ? escapeHtml(entry.openPath) : ''} → ${escapeHtml(targetText(entry))}</div>
+            <div class="sm-row-desc proxy-row-desc">/svc/${escapeHtml(entry.slug)}${escapeHtml(defaultOpenSegment(entry))} → ${escapeHtml(targetText(entry))}</div>
           </div>
           <div class="sm-row-actions proxy-row-actions">
-            <button type="button" class="btn-secondary sm-btn proxy-open-btn proxy-open" title="新标签页打开" aria-label="打开">${ICONS.open}</button>
+            <button type="button" class="btn-secondary sm-btn proxy-open-btn proxy-open" title="打开默认路径" aria-label="打开">${ICONS.open}</button>
             <div class="proxy-actions-stack">
               <button type="button" class="btn-secondary sm-btn proxy-edit" title="编辑" aria-label="编辑">${ICONS.edit}</button>
               <button type="button" class="btn-secondary sm-btn sm-btn-danger proxy-del" title="删除" aria-label="删除">${ICONS.trash}</button>
@@ -234,7 +261,13 @@ export class ProxyUi {
   }
 
   private async remove(entry: ProxyEntry): Promise<void> {
-    if (!confirm(`确定删除反代「${entry.name}」（/svc/${entry.slug}）？`)) return;
+    const ok = await confirmAction({
+      title: `删除反代「${entry.name}」`,
+      message: `删除后 /svc/${entry.slug} 将无法访问，可通过新建重新配置。`,
+      confirmText: '删除',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await proxyApi.remove(entry.id);
       this.showToast('已删除');
@@ -246,14 +279,16 @@ export class ProxyUi {
 
   private openForm(entry: ProxyEntry | null): void {
     const isEdit = !!entry;
-    const value = entry ?? {
-      name: '',
-      slug: '',
-      host: '127.0.0.1',
-      port: 0,
-      scheme: 'http' as const,
-      openPath: '',
-    };
+    // 路径表：新建时默认一条 "/"（默认要认证）
+    let paths: PathDraft[] = (entry?.paths?.length
+      ? entry.paths
+      : [{ path: '/', requireAuth: true }]
+    ).map((p) => ({ path: p.path, requireAuth: p.requireAuth !== false }));
+    let defaultIdx = Math.max(
+      0,
+      paths.findIndex((p) => p.path === (entry?.defaultPath ?? '/')),
+    );
+
     this.formHost.innerHTML = `
       <div class="modal sm-form-dialog" role="dialog">
         <header class="modal-header">
@@ -264,47 +299,74 @@ export class ProxyUi {
           <div class="settings-row sm-form-row-head">
             <label class="settings-field settings-field-grow">
               <span>名称</span>
-              <input name="name" maxlength="64" value="${escapeHtml(value.name)}" placeholder="例如：内部工具" />
+              <input name="name" maxlength="64" value="${escapeHtml(entry?.name ?? '')}" placeholder="例如：内部工具" />
             </label>
             <label class="settings-field settings-field-grow">
               <span>路径名 (*)</span>
-              <input name="slug" required maxlength="63" value="${escapeHtml(value.slug)}" placeholder="例如：my-app" />
+              <input name="slug" required maxlength="63" value="${escapeHtml(entry?.slug ?? '')}" placeholder="例如：my-app" />
             </label>
           </div>
           <div class="settings-row sm-form-row-head">
             <label class="settings-field proxy-field-scheme">
               <span>协议</span>
               <select name="scheme">
-                <option value="http" ${value.scheme === 'http' ? 'selected' : ''}>http</option>
-                <option value="https" ${value.scheme === 'https' ? 'selected' : ''}>https</option>
+                <option value="http" ${(entry?.scheme ?? 'http') === 'http' ? 'selected' : ''}>http</option>
+                <option value="https" ${(entry?.scheme ?? 'http') === 'https' ? 'selected' : ''}>https</option>
               </select>
             </label>
             <label class="settings-field settings-field-grow">
               <span>目标 IP / 主机 (*)</span>
-              <input name="host" required value="${escapeHtml(value.host)}" placeholder="127.0.0.1" />
+              <input name="host" required value="${escapeHtml(entry?.host ?? '127.0.0.1')}" placeholder="127.0.0.1" />
             </label>
             <label class="settings-field settings-field-grow">
               <span>端口（留空自动）</span>
-              <input name="port" inputmode="numeric" value="${value.port || ''}" placeholder="80" />
-            </label>
-            <label class="settings-field settings-field-grow">
-              <span>打开路径（可选）</span>
-              <input name="open_path" maxlength="120" value="${escapeHtml(value.openPath ?? '')}" placeholder="例如：/admin" />
+              <input name="port" inputmode="numeric" value="${entry?.port || ''}" placeholder="80" />
             </label>
           </div>
-          <p class="proxy-form-hint">访问地址：<code id="proxy-url-preview">/svc/&lt;路径名&gt;/</code></p>
+          <div class="proxy-paths-block">
+            <div class="proxy-paths-head">
+              <span class="proxy-paths-title">访问路径（认证设置）</span>
+              <button type="button" class="btn-secondary proxy-path-add">+ 添加路径</button>
+            </div>
+            <div class="proxy-path-table"></div>
+            <p class="proxy-form-hint proxy-path-hint">默认路径：「打开」按钮会自动跳转的路径。取消某路径的认证后，该路径无需登录 browser-terminal 即可访问（路径将公开）。</p>
+          </div>
+          <p class="proxy-form-hint">访问地址（默认打开）：<code id="proxy-url-preview">/svc/&lt;路径名&gt;/</code></p>
           <p class="proxy-form-hint">反代地址：<code id="proxy-target-preview">http://127.0.0.1:80</code></p>
           <div class="modal-footer">
             <button type="button" class="btn-secondary proxy-form-cancel">取消</button>
             <button type="submit" class="btn-primary">${isEdit ? '保存' : '添加'}</button>
           </div>
         </form>
+      </div>
+      <div class="modal-overlay proxy-path-edit-overlay" hidden>
+        <div class="modal sm-path-edit-dialog" role="dialog">
+          <header class="modal-header">
+            <div class="modal-header-text"><h2>编辑路径</h2></div>
+            <button type="button" class="modal-close proxy-path-edit-close" aria-label="关闭">×</button>
+          </header>
+          <form class="sm-form modal-body proxy-path-edit-form">
+            <label class="settings-field">
+              <span>路径</span>
+              <input name="path" required maxlength="120" placeholder="例如：/ ，/admin 或 /v1" />
+            </label>
+            <label class="settings-field sm-check">
+              <input type="checkbox" name="require_auth" checked />
+              <span>需要 browser-terminal 登录认证</span>
+            </label>
+            <p class="proxy-form-hint proxy-path-hint">路径按前缀匹配（"/" 兜底其它所有路径）。取消勾选后，该路径无需登录 browser-terminal 即可访问。</p>
+            <p class="proxy-path-err" hidden></p>
+            <div class="modal-footer">
+              <button type="button" class="btn-secondary proxy-path-edit-cancel">取消</button>
+              <button type="submit" class="btn-primary">确定</button>
+            </div>
+          </form>
+        </div>
       </div>`;
     this.formHost.hidden = false;
 
     const form = this.formHost.querySelector<HTMLFormElement>('.sm-form')!;
     const slugInput = form.querySelector<HTMLInputElement>('input[name="slug"]')!;
-    const nameInput = form.querySelector<HTMLInputElement>('input[name="name"]')!;
     const preview = form.querySelector<HTMLElement>('#proxy-url-preview')!;
     // 访问地址预览：直接拼字符串，避免 new URL 把占位符里的 <> 编码成 %3C…
     let pathPrefix = '/';
@@ -313,11 +375,11 @@ export class ProxyUi {
     } catch {
       pathPrefix = new URL(baseUrl()).pathname;
     }
-    const openPathInput = form.querySelector<HTMLInputElement>('input[name="open_path"]');
     const hostInput = form.querySelector<HTMLInputElement>('input[name="host"]')!;
     const portInput = form.querySelector<HTMLInputElement>('input[name="port"]')!;
     const schemeSelect = form.querySelector<HTMLSelectElement>('select[name="scheme"]')!;
     const targetPreview = form.querySelector<HTMLElement>('#proxy-target-preview')!;
+    const table = form.querySelector<HTMLElement>('.proxy-path-table')!;
     /** 端口留空时按协议猜：http→80，https→443 */
     const effectivePort = (): string => {
       const raw = portInput.value.trim();
@@ -326,20 +388,13 @@ export class ProxyUi {
     };
     const syncPreview = (): void => {
       const slug = slugInput.value.trim().toLowerCase().replace(/^\/+|\/+$/g, '');
-      let openPath = (openPathInput?.value ?? '').trim();
-      if (openPath && !openPath.startsWith('/')) openPath = `/${openPath}`;
-      openPath = openPath.replace(/\/+$/, '');
+      const dp = paths[defaultIdx]?.path ?? '/';
       const base = `${pathPrefix}svc/${slug || '<路径名>'}`;
-      preview.textContent = openPath ? `${base}${openPath}` : `${base}/`;
+      // dp 自带前导斜杠（如 "/admin"）：直接拼接，"/" 时补成 base/
+      preview.textContent = dp === '/' ? `${base}/` : `${base}${dp}`;
       const host = hostInput.value.trim() || '<目标主机>';
-      targetPreview.textContent = formatTarget(
-        schemeSelect.value,
-        host,
-        effectivePort(),
-        openPath,
-      );
+      targetPreview.textContent = formatTarget(schemeSelect.value, host, effectivePort());
     };
-    openPathInput?.addEventListener('input', syncPreview);
     hostInput.addEventListener('input', syncPreview);
     portInput.addEventListener('input', syncPreview);
     schemeSelect.addEventListener('change', () => {
@@ -347,10 +402,9 @@ export class ProxyUi {
       syncPreview();
     });
     portInput.placeholder = schemeSelect.value === 'https' ? '443' : '80';
-    // 名称不再联动路径名（用户要求：名称改动不影响路径名）
+    // 路径名只允许单段：输入时就把 / 等非法字符过滤掉
     slugInput.addEventListener('input', () => {
       slugInput.dataset.touched = '1';
-      // 路径名只允许单段：输入时就把 / 等非法字符过滤掉
       const cleaned = slugInput.value
         .toLowerCase()
         .replace(/[^a-z0-9-]+/g, '-')
@@ -359,6 +413,107 @@ export class ProxyUi {
       if (cleaned !== slugInput.value) slugInput.value = cleaned;
       syncPreview();
     });
+
+    /** 渲染路径表 */
+    const renderPaths = (): void => {
+      table.innerHTML = paths
+        .map(
+          (p, idx) => `
+          <div class="proxy-path-row" data-idx="${idx}">
+            <div class="proxy-path-main">
+              <code class="proxy-path-code">${escapeHtml(p.path)}</code>
+              <span class="proxy-path-badge ${p.requireAuth ? 'proxy-path-auth' : 'proxy-path-open'}">${p.requireAuth ? '需登录' : '免登录'}</span>
+              ${idx === defaultIdx ? '<span class="proxy-path-default">默认</span>' : ''}
+            </div>
+            <div class="proxy-path-actions">
+              <button type="button" class="btn-secondary proxy-path-btn proxy-path-default-btn" ${idx === defaultIdx ? 'disabled' : ''} title="设为默认路径">设为默认</button>
+              <button type="button" class="btn-secondary proxy-path-btn proxy-path-edit-btn" title="编辑">编辑</button>
+              <button type="button" class="btn-secondary proxy-path-btn sm-btn-danger proxy-path-del-btn" ${paths.length === 1 ? 'disabled' : ''} title="删除">删除</button>
+            </div>
+          </div>`,
+        )
+        .join('');
+      for (const row of table.querySelectorAll<HTMLElement>('.proxy-path-row')) {
+        const idx = Number(row.dataset.idx);
+        row.querySelector('.proxy-path-default-btn')?.addEventListener('click', () => {
+          defaultIdx = idx;
+          renderPaths();
+          syncPreview();
+        });
+        row.querySelector('.proxy-path-edit-btn')?.addEventListener('click', () =>
+          openPathEdit(idx),
+        );
+        row.querySelector('.proxy-path-del-btn')?.addEventListener('click', () => {
+          if (paths.length === 1) return;
+          paths.splice(idx, 1);
+          if (defaultIdx >= paths.length) defaultIdx = paths.length - 1;
+          else if (defaultIdx === idx) defaultIdx = 0;
+          renderPaths();
+          syncPreview();
+        });
+      }
+    };
+
+    /** 路径编辑/新增对话框 */
+    const editOverlay = this.formHost.querySelector<HTMLElement>('.proxy-path-edit-overlay')!;
+    const editDialog = editOverlay.querySelector<HTMLElement>('.sm-path-edit-dialog')!;
+    const editForm = editOverlay.querySelector<HTMLFormElement>('.proxy-path-edit-form')!;
+    const editPathInput = editForm.querySelector<HTMLInputElement>('input[name="path"]')!;
+    const editAuthInput = editForm.querySelector<HTMLInputElement>('input[name="require_auth"]')!;
+    const editErrEl = editForm.querySelector<HTMLElement>('.proxy-path-err')!;
+    let editingIdx = -1;
+    const closePathEdit = (): void => {
+      editOverlay.hidden = true;
+    };
+
+    const openPathEdit = (idx: number): void => {
+      editingIdx = idx;
+      editErrEl.hidden = true;
+      const existing = idx >= 0 ? paths[idx] : null;
+      editPathInput.value = existing ? existing.path : '';
+      editAuthInput.checked = existing ? existing.requireAuth : true;
+      editPathInput.placeholder = paths.some((p) => p.path === '/') ? '/admin' : '/';
+      editOverlay.hidden = false;
+      editPathInput.focus();
+      editPathInput.select();
+    };
+
+    editOverlay.addEventListener('click', (ev) => {
+      if (ev.target === editOverlay) closePathEdit();
+    });
+    editDialog.addEventListener('click', (ev) => ev.stopPropagation());
+    editOverlay.querySelector('.proxy-path-edit-close')?.addEventListener('click', closePathEdit);
+    editOverlay.querySelector('.proxy-path-edit-cancel')?.addEventListener('click', closePathEdit);
+    editForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const v = normalizePathInput(editPathInput.value);
+      const err = pathInputError(v);
+      if (err) {
+        editErrEl.textContent = err;
+        editErrEl.hidden = false;
+        return;
+      }
+      const dup = paths.findIndex((p, i) => i !== editingIdx && p.path === v);
+      if (dup >= 0) {
+        editErrEl.textContent = `路径「${v}」已存在`;
+        editErrEl.hidden = false;
+        return;
+      }
+      const requireAuth = editAuthInput.checked;
+      if (editingIdx < 0) {
+        paths.push({ path: v, requireAuth });
+      } else {
+        paths[editingIdx] = { path: v, requireAuth };
+      }
+      closePathEdit();
+      renderPaths();
+      syncPreview();
+    });
+
+    this.formHost
+      .querySelector('.proxy-path-add')
+      ?.addEventListener('click', () => openPathEdit(-1));
+    renderPaths();
     syncPreview();
 
     this.formHost.querySelector('.proxy-form-close')?.addEventListener('click', () => {
@@ -379,7 +534,8 @@ export class ProxyUi {
         scheme: (String(data.get('scheme') ?? 'http') === 'https' ? 'https' : 'http') as
           | 'http'
           | 'https',
-        open_path: String(data.get('open_path') ?? '').trim(),
+        paths: paths.map((p) => ({ path: p.path, require_auth: p.requireAuth })),
+        default_path: paths[defaultIdx]?.path ?? '/',
       };
       void this.save(entry, payload);
     });
@@ -393,7 +549,8 @@ export class ProxyUi {
       host: string;
       port: number;
       scheme: 'http' | 'https';
-      open_path: string;
+      paths: { path: string; require_auth: boolean }[];
+      default_path: string;
     },
   ): Promise<void> {
     try {

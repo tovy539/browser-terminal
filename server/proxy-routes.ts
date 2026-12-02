@@ -5,6 +5,7 @@ import httpProxy from 'http-proxy';
 import { isAuthRequired, verifyToken } from './auth.js';
 import { resolveAuthToken } from './cookies.js';
 import {
+  authRequiredFor,
   createProxy,
   deleteProxy,
   basePathError,
@@ -13,13 +14,14 @@ import {
   getProxyBySlug,
   listProxies,
   normalizeBasePath,
+  normalizePath,
+  normalizePaths,
   reorderProxies,
-  normalizeOpenPath,
-  openPathError,
   slugError,
   targetError,
   updateProxy,
   type ProxyEntry,
+  type ProxyPath,
 } from './proxy-store.js';
 
 /** 浏览器抓取时不带 cookie 的公开元数据，不要求登录 */
@@ -95,10 +97,13 @@ export function registerProxyRoutes(app: Express, server: Server): void {
       res.status(422).json({ error: bErr });
       return;
     }
-    const openPath = normalizeOpenPath(body.open_path);
-    const oErr = openPathError(openPath);
-    if (oErr) {
-      res.status(422).json({ error: oErr });
+    const pathsNorm: { paths: ProxyPath[]; defaultPath: string } = {
+      paths: [],
+      defaultPath: '/',
+    };
+    const pErr = normalizePaths(body.paths, body.default_path, pathsNorm);
+    if (pErr) {
+      res.status(422).json({ error: pErr });
       return;
     }
     const tErr = targetError(host, port);
@@ -107,7 +112,16 @@ export function registerProxyRoutes(app: Express, server: Server): void {
       return;
     }
     res.status(201).json(
-      createProxy({ name, slug, host, port, scheme, basePath, openPath }),
+      createProxy({
+        name,
+        slug,
+        host,
+        port,
+        scheme,
+        basePath,
+        paths: pathsNorm.paths,
+        defaultPath: pathsNorm.defaultPath,
+      }),
     );
   });
 
@@ -139,14 +153,27 @@ export function registerProxyRoutes(app: Express, server: Server): void {
       }
       patch.basePath = bp;
     }
-    if (body.open_path !== undefined) {
-      const op = normalizeOpenPath(body.open_path);
-      const oErr = openPathError(op);
-      if (oErr) {
-        res.status(422).json({ error: oErr });
-        return;
+    if (body.paths !== undefined || body.default_path !== undefined) {
+      if (body.paths !== undefined) {
+        const norm: { paths: ProxyPath[]; defaultPath: string } = {
+          paths: [],
+          defaultPath: entry.defaultPath,
+        };
+        const pErr = normalizePaths(body.paths, body.default_path ?? entry.defaultPath, norm);
+        if (pErr) {
+          res.status(422).json({ error: pErr });
+          return;
+        }
+        patch.paths = norm.paths;
+        patch.defaultPath = norm.defaultPath;
+      } else {
+        const dp = normalizePath(body.default_path);
+        if (!entry.paths.some((p) => p.path === dp)) {
+          res.status(422).json({ error: '默认路径必须在路径表中' });
+          return;
+        }
+        patch.defaultPath = dp;
       }
-      patch.openPath = op;
     }
     if (patch.slug != null) {
       const slugErr = slugError(patch.slug);
@@ -216,7 +243,12 @@ export function registerProxyRoutes(app: Express, server: Server): void {
     }
     // 剥掉 /svc/<slug> 前缀，拼上上游基础路径
     const rest = relRaw.slice(slug.length).replace(/^\/+/, '');
-    if (!authorized(req) && !PUBLIC_METADATA.test(`/${rest}`)) {
+    // 按路径表逐路径鉴权：该路径免认证（requireAuth=false）时无需登录 browser-terminal
+    if (
+      authRequiredFor(entry, rest) &&
+      !authorized(req) &&
+      !PUBLIC_METADATA.test(`/${rest}`)
+    ) {
       res
         .status(401)
         .type('text/html')
@@ -283,20 +315,24 @@ export function registerProxyRoutes(app: Express, server: Server): void {
   server.on('upgrade', (req, socket, head) => {
     const url = req.url ?? '';
     if (!url.startsWith('/svc/')) return;
-    if (!authorized(req as unknown as Request)) {
-      socket.destroy();
-      return;
-    }
-    const relRaw = url.slice('/svc/'.length);
+    const raw = url.slice('/svc/'.length);
+    // upgrade 请求也可能带 query：先剥掉再匹配路径
+    const qIndex = raw.indexOf('?');
+    const relRaw = qIndex >= 0 ? raw.slice(0, qIndex) : raw;
     const entry = findProxyForPath(relRaw);
     if (!entry) {
       socket.destroy();
       return;
     }
     const slug = entry.slug;
+    const rest = relRaw.slice(slug.length).replace(/^\/+/, '');
+    // 按路径表逐路径鉴权：该路径免认证时 WebSocket 也直接放行
+    if (authRequiredFor(entry, rest) && !authorized(req as unknown as Request)) {
+      socket.destroy();
+      return;
+    }
     const basePath = entry.basePath ?? '/';
     (req as unknown as Request & { proxySlug?: string }).proxySlug = slug;
-    const rest = relRaw.slice(slug.length).replace(/^\/+/, '');
     req.url = upstreamPath(basePath, rest);
     proxy.ws(req, socket, head, { target: targetOf(entry) }, () => socket.destroy());
   });

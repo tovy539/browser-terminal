@@ -23,6 +23,8 @@ export class BrowserPage {
   private closed = false;
   private attaching = false;
   private startedOnce = false;
+  /** 缺少音频依赖的提示只弹一次 */
+  private audioHintShown = false;
   /** 显示模式：tile=平铺（缩放到窗口），pixel=原始像素（1:1，不缩放） */
   private mode: 'tile' | 'pixel' =
     localStorage.getItem('bt-browser-mode') === 'pixel' ? 'pixel' : 'tile';
@@ -113,6 +115,7 @@ export class BrowserPage {
           </label>
           <div class="browser-settings-hint">手机类分辨率会自动启用移动端视口与触摸。</div>
           <div class="browser-settings-actions">
+            <button type="button" class="btn-secondary browser-settings-export">导出 cookie</button>
             <button type="button" class="btn-secondary browser-settings-cancel">取消</button>
             <button type="button" class="btn-primary browser-settings-ok">确定</button>
           </div>
@@ -322,6 +325,10 @@ export class BrowserPage {
           );
           break;
         }
+        if (msg.code === 'no-pulseaudio') {
+          this.showAudioUnsupportedPrompt(msg);
+          break;
+        }
         this.statusEl.textContent = msg.message ?? '浏览器操作失败';
         this.toast(msg.message ?? '浏览器操作失败');
         break;
@@ -514,59 +521,111 @@ export class BrowserPage {
     this.tabsEl.appendChild(add);
   }
 
-  private showInstallPrompt(
-    message: string,
-    downloadUrl?: string,
-    installCommand?: string,
-    searched?: string[],
-  ): void {
+  /** 通用安装/提示弹窗：遮罩 + 命令复制 + 关闭 */
+  private showInfoPrompt(opts: {
+    title: string;
+    message: string;
+    installCommand?: string;
+    searched?: string[];
+    /** 允许内联 <code> 等固定 HTML（内容由代码写死，非用户输入） */
+    hintHtml?: string;
+    downloadUrl?: string;
+  }): void {
     document.querySelector('.browser-install-overlay')?.remove();
     const overlay = document.createElement('div');
     overlay.className = 'browser-install-overlay modal-overlay';
     overlay.innerHTML = `
-      <div class="modal browser-install-dialog" role="dialog" aria-labelledby="install-title">
+      <div class="modal browser-install-dialog" role="dialog" aria-labelledby="info-prompt-title">
         <header class="modal-header">
-          <div class="modal-header-text"><h2 id="install-title">未找到浏览器</h2></div>
+          <div class="modal-header-text"><h2 id="info-prompt-title">${this.escape(opts.title)}</h2></div>
           <button type="button" class="modal-close" aria-label="关闭">×</button>
         </header>
         <div class="modal-body">
-          <p class="browser-install-text">${this.escape(message)}</p>
-          <p class="browser-install-text">在服务器的终端窗口（任意「本机」窗口）里执行下面的命令即可安装官方 Chrome（自带 H.264/AAC，能播 MP4）：</p>
-          <pre class="browser-install-cmd"></pre>
-          <p class="browser-install-hint">或者在你自己的电脑下载后，用 <code>upload</code> 拖进来再安装：<br />
-            <code>apt-get install -y ./google-chrome-stable_current_amd64.deb</code></p>
           ${
-            downloadUrl
-              ? `<p class="browser-install-hint">下载地址：<a class="browser-install-link" target="_blank" rel="noreferrer">${this.escape(downloadUrl)}</a></p>`
+            opts.message
+              ? `<p class="browser-install-text">${this.escape(opts.message)}</p>`
               : ''
           }
           ${
-            searched && searched.length
-              ? `<p class="browser-install-searched">已查找：${searched.map((x) => `<code>${this.escape(x)}</code>`).join('、')}</p>`
+            opts.downloadUrl
+              ? `<p class="browser-install-hint">下载地址：<a class="browser-install-link" target="_blank" rel="noreferrer">${this.escape(opts.downloadUrl)}</a></p>`
+              : ''
+          }
+          ${
+            opts.installCommand
+              ? `<p class="browser-install-text">在服务器的终端窗口（任意「本机」窗口）里执行下面的命令即可：</p><pre class="browser-install-cmd"></pre>`
+              : ''
+          }
+          ${opts.hintHtml ? `<p class="browser-install-hint">${opts.hintHtml}</p>` : ''}
+          ${
+            opts.searched && opts.searched.length
+              ? `<p class="browser-install-searched">已查找：${opts.searched.map((x) => `<code>${this.escape(x)}</code>`).join('、')}</p>`
               : ''
           }
           <div class="modal-footer">
             <button type="button" class="btn-secondary browser-install-close">关闭</button>
-            <button type="button" class="btn-primary browser-install-copy">复制安装命令</button>
+            ${
+              opts.installCommand
+                ? `<button type="button" class="btn-primary browser-install-copy">复制安装命令</button>`
+                : ''
+            }
           </div>
         </div>
       </div>`;
     document.body.appendChild(overlay);
-    const cmd = overlay.querySelector<HTMLElement>('.browser-install-cmd')!;
-    cmd.textContent = installCommand ?? '';
+    const cmd = overlay.querySelector<HTMLElement>('.browser-install-cmd');
+    if (cmd) cmd.textContent = opts.installCommand ?? '';
     const link = overlay.querySelector<HTMLAnchorElement>('.browser-install-link');
-    if (link && downloadUrl) link.href = downloadUrl;
+    if (link && opts.downloadUrl) link.href = opts.downloadUrl;
     const close = (): void => overlay.remove();
     overlay.querySelector('.modal-close')?.addEventListener('click', close);
     overlay.querySelector('.browser-install-close')?.addEventListener('click', close);
     overlay.addEventListener('mousedown', (ev) => {
       if (ev.target === overlay) close();
     });
-    overlay.querySelector('.browser-install-copy')?.addEventListener('click', () => {
-      void navigator.clipboard?.writeText(installCommand ?? '').then(
-        () => this.toast('安装命令已复制，到终端粘贴执行即可'),
-        () => this.toast('复制失败，请手动选中命令复制'),
-      );
+    const copyBtn = overlay.querySelector('.browser-install-copy');
+    if (copyBtn) {
+      copyBtn.addEventListener('click', () => {
+        void navigator.clipboard?.writeText(opts.installCommand ?? '').then(
+          () => this.toast('安装命令已复制，到终端粘贴执行即可'),
+          () => this.toast('复制失败，请手动选中命令复制'),
+        );
+      });
+    }
+  }
+
+  /** 服务器上没有浏览器：提示怎么安装 Chrome */
+  private showInstallPrompt(
+    message: string,
+    downloadUrl?: string,
+    installCommand?: string,
+    searched?: string[],
+  ): void {
+    this.showInfoPrompt({
+      title: '未找到浏览器',
+      message,
+      installCommand,
+      searched,
+      downloadUrl,
+      hintHtml:
+        '或者在你自己的电脑下载后，用 <code>upload</code> 拖进终端再安装：<code>apt-get install -y ./google-chrome-stable_current_amd64.deb</code>',
+    });
+  }
+
+  /** 服务器缺少音频依赖（pulseaudio/ffmpeg）：提示怎么安装，浏览器本身不受影响 */
+  private showAudioUnsupportedPrompt(msg: WsMessage): void {
+    if (this.audioHintShown) return;
+    this.audioHintShown = true;
+    const installCommand =
+      msg.installCommand ?? 'sudo apt-get update && sudo apt-get install -y pulseaudio ffmpeg';
+    this.showInfoPrompt({
+      title: '浏览器声音不可用（缺少音频组件）',
+      message:
+        msg.message ??
+        '服务器未安装 pulseaudio / ffmpeg，浏览器画面和操作正常，但没有声音。',
+      installCommand,
+      searched: msg.searched ?? ['pulseaudio', 'ffmpeg'],
+      hintHtml: '把上面的命令粘贴到服务器的终端窗口执行，装好后重启服务（./run.sh restart）即可恢复声音。',
     });
   }
 
@@ -708,6 +767,19 @@ export class BrowserPage {
       settingsEl0.hidden = true;
     };
     this.root.querySelector('.browser-settings-cancel')?.addEventListener('click', closeSettings);
+    this.root
+      .querySelector('.browser-settings-export')
+      ?.addEventListener('click', () => {
+        if (!this.sessionId) {
+          this.toast('浏览器会话还没建立，等画面出来后再试');
+          return;
+        }
+        const url = new URL(
+          `cookie-export?id=${encodeURIComponent(this.sessionId)}`,
+          window.location.href,
+        ).toString();
+        window.open(url, '_blank', 'noopener');
+      });
 
     this.urlInput.addEventListener('focus', () => this.urlInput.select());
     this.urlInput.addEventListener('keydown', (ev) => {
@@ -758,7 +830,8 @@ export class BrowserPage {
     // 悬停也要转发：很多站点的"关闭"按钮只有 :hover 才显示/可点
     this.canvas.addEventListener('pointermove', (ev) => {
       const now = Date.now();
-      if (now - this.lastMove < 30) return;
+      // 悬停 30ms 一次够了；拖动时加密到 ~12ms，滑块验证码要的是一段连续的轨迹
+      if (now - this.lastMove < (this.mouseDown ? 12 : 30)) return;
       this.lastMove = now;
       const { x, y } = this.coords(ev);
       this.sendInput({ kind: 'mouse', event: 'moved', x, y, buttons: ev.buttons, modifiers: this.modifiers(ev) });
