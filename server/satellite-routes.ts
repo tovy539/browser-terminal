@@ -5,25 +5,20 @@ import { buildAnchorPackage, buildBeaconUpdatePackage } from './satellite-packag
 import { requireTerminalSession } from './auth-guard.js';
 import {
   createInvite,
-  createMapping,
   deleteInvite,
   listInvites,
   measureLatency,
   speedSnapshot,
   startSpeedTest,
   stopSpeedTest,
-  deleteMapping,
   listBuildTargets,
-  listMappings,
   listSatellites,
   renameSatellite,
   reorderSatellites,
   resetSatelliteToken,
   satelliteToken,
   startBeaconUpdate,
-  toggleMapping,
   unbindSatellite,
-  updateMapping,
 } from './satellite.js';
 
 /** 依据请求头推导信标应连接的 wss 地址（兼容反向代理和子路径部署） */
@@ -46,13 +41,12 @@ function externalWsUrl(req: import('express').Request, base: string): string {
 }
 
 export function registerSatelliteRoutes(app: Express): void {
-  // 面板状态：token / 下载目标 / 卫星列表 / 映射
+  // 面板状态：token / 下载目标 / 卫星列表 / 邀请码（端口映射走 /api/port-mappings）
   app.get('/api/satellite/state', requireTerminalSession, (_req, res) => {
     res.json({
       token: satelliteToken(),
       targets: listBuildTargets(),
       satellites: listSatellites(),
-      mappings: listMappings(),
       invites: listInvites(),
     });
   });
@@ -274,42 +268,6 @@ export function registerSatelliteRoutes(app: Express): void {
     } catch (e) {
       res.status(502).json({ error: e instanceof Error ? e.message : '更新失败' });
     }
-  });
-
-  // 端口映射
-  app.post('/api/satellite/mappings', requireTerminalSession, (req, res) => {
-    const result = createMapping(req.body ?? {});
-    if (!result.ok) {
-      res.status(400).json({ error: result.error });
-      return;
-    }
-    res.json({ mapping: result.mapping });
-  });
-
-  app.put('/api/satellite/mappings/:id', requireTerminalSession, (req, res) => {
-    const result = updateMapping(String(req.params.id), req.body ?? {});
-    if (!result.ok) {
-      res.status(400).json({ error: result.error });
-      return;
-    }
-    res.json({ mapping: result.mapping });
-  });
-
-  app.delete('/api/satellite/mappings/:id', requireTerminalSession, (req, res) => {
-    if (!deleteMapping(String(req.params.id))) {
-      res.status(404).json({ error: '映射不存在' });
-      return;
-    }
-    res.json({ ok: true });
-  });
-
-  app.post('/api/satellite/mappings/:id/toggle', requireTerminalSession, (req, res) => {
-    const enabled = Boolean(req.body?.enabled);
-    if (!toggleMapping(String(req.params.id), enabled)) {
-      res.status(404).json({ error: '映射不存在' });
-      return;
-    }
-    res.json({ ok: true });
   });
 
   // 供检查用（调试）

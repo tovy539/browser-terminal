@@ -543,6 +543,8 @@ void printHelp() {
                "环境变量（可选，优先级：命令行 > 环境变量 > 配置文件）：ANCHOR_CONFIG /\n"
                "   ANCHOR_URL / ANCHOR_TOKEN / ANCHOR_CA / ANCHOR_INSECURE / ANCHOR_NAME / ANCHOR_DEBUG\n"
                "   BEACON_DNS / BEACON_RESOLVE（同 --dns / --resolve）\n"
+               "   BEACON_DNS_TIMEOUT_MS / BEACON_CONNECT_TIMEOUT_MS（默认 1000 / 4000 毫秒）\n"
+               "   BEACON_DNS_CACHE（默认 ~/.beacon-dns-cache，缓存上次成功的 IP）\n"
                "\n"
                "首次接入后，接入令牌与本机 id 绑定成为该设备的专属令牌，服务端随即换一个新的\n"
                "共享令牌给其他设备；重连时程序自动用配置里的绑定令牌，无需重复复制新令牌。\n"
@@ -3218,7 +3220,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < wait * 10 && !g_stop.load(); i++) {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    backoff = std::min(backoff * 2, 60);
+    backoff = std::min(backoff * 2, 10);
   }
 
   // 退出前清理

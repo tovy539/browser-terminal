@@ -2,6 +2,7 @@ import type { Express, Request, Response, NextFunction } from 'express';
 import {
   deleteSshProfile,
   listSshProfiles,
+  reorderSshProfiles,
   upsertSshProfile,
   type SshAuthType,
 } from './ssh-profiles.js';
@@ -48,6 +49,15 @@ export function registerSshRoutes(app: Express): void {
       privateKey: typeof body.privateKey === 'string' ? body.privateKey : undefined,
     });
     res.json({ profile });
+  });
+
+  app.post('/api/ssh/profiles/reorder', requireAuth, (req, res) => {
+    const order = (req.body as { order?: unknown })?.order;
+    if (!Array.isArray(order) || order.some((id) => typeof id !== 'string' || !id)) {
+      res.status(400).json({ error: 'order 必须是 SSH 连接 id 数组' });
+      return;
+    }
+    res.json({ profiles: reorderSshProfiles(order as string[]) });
   });
 
   app.delete('/api/ssh/profiles/:id', requireAuth, (req, res) => {

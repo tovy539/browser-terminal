@@ -11,33 +11,43 @@ import {
 import {
   deleteSshProfile,
   fetchSshProfiles,
+  reorderSshProfiles,
   saveSshProfile,
   type SshProfilePublic,
 } from './ssh-api';
 import { logoutSession } from './auth';
-import { createDefaultAppState } from './persistence';
+import {
+  createDefaultAppState,
+  normalizeHiddenTabActions,
+  normalizeTabActionOrder,
+} from './persistence';
 import { applySplitLayoutSizes, renderSplitView } from './split-view';
 import { initStateSync, markRevision, pushState } from './state-sync';
 import { TerminalPane } from './terminal-pane';
 import { bindBackdropDismiss } from './modal-backdrop';
+import { confirmAction } from './confirm-dialog';
 import { ServiceManagerUi } from './service-manager-ui';
 import { CronUi } from './cron-ui';
 import { ProxyUi } from './proxy-ui';
 import { SatelliteUi } from './satellite-ui';
+import { PortMappingUi } from './port-mapping-ui';
 import { ProcessUi } from './process-ui';
-import { BrowserLauncher } from './browser-launcher';
+import { BrowserLauncher, TAB_ICON_BROWSER } from './browser-launcher';
 import { FileTransferUi } from './file-transfer-ui';
 import {
   clampScrollbackLines,
   MAX_TERMINAL_SCROLLBACK_LINES,
   MIN_TERMINAL_SCROLLBACK_LINES,
 } from './terminal-scrollback';
-import type {
-  AppState,
-  PaneConnection,
-  SplitDirection,
-  TabState,
-  TerminalAttachConnection,
+import {
+  DEFAULT_TAB_ACTION_ORDER,
+  TAB_ACTION_KEYS,
+  type AppState,
+  type PaneConnection,
+  type SplitDirection,
+  type TabActionKey,
+  type TabState,
+  type TerminalAttachConnection,
 } from './types';
 import { terminalSocket } from './ws-client';
 import { satelliteApi } from './satellite-api';
@@ -68,9 +78,23 @@ const TAB_ICON_CRON = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill="no
 
 const TAB_ICON_BEACON = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 21h11"/><path d="M9.5 21 12 6.5 14.5 21"/><circle cx="12" cy="4.3" r="1.7"/><path d="M8 7.5 4.5 5.5"/><path d="M16 7.5 19.5 5.5"/></svg>`;
 
+/** 端口映射：一个插头，和文件传输的双箭头区分开 */
+const TAB_ICON_PORTMAP = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3v4.5"/><path d="M15 3v4.5"/><path d="M7 7.5h10v3a5 5 0 0 1-10 0z"/><path d="M12 15.5V21"/></svg>`;
+
 const TAB_ICON_PROCESS = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 12 7 12 9.5 5.5 13.5 18.5 16 12 21 12"/></svg>`;
 
 const TAB_ICON_LOGOUT = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>`;
+
+const TAB_ACTION_META: Record<TabActionKey, { name: string; icon: string }> = {
+  ft: { name: '文件传输', icon: TAB_ICON_TRANSFER },
+  browser: { name: '无头浏览器', icon: TAB_ICON_BROWSER },
+  proxy: { name: '反代', icon: TAB_ICON_PROXY },
+  cron: { name: '定时任务', icon: TAB_ICON_CRON },
+  services: { name: '服务管理', icon: TAB_ICON_SERVICES },
+  process: { name: '进程管理器', icon: TAB_ICON_PROCESS },
+  'port-map': { name: '端口映射', icon: TAB_ICON_PORTMAP },
+  satellite: { name: '信标', icon: TAB_ICON_BEACON },
+};
 
 function appStateFingerprint(state: AppState): string {
   return JSON.stringify({
@@ -84,6 +108,8 @@ function appStateFingerprint(state: AppState): string {
     themeBackground: state.themeBackground,
     themeUi: state.themeUi,
     themeText: state.themeText,
+    tabActionOrder: state.tabActionOrder ?? DEFAULT_TAB_ACTION_ORDER,
+    hiddenTabActions: state.hiddenTabActions ?? [],
     tabs: state.tabs.map((t) => ({
       id: t.id,
       title: t.title,
@@ -191,6 +217,7 @@ export class App {
   private tabWorkspaceHosts = new Map<string, HTMLElement>();
   private tabLayoutSignatures = new Map<string, string>();
   private lastStateFingerprint = '';
+  private tabActionDragging = false;
   private appliedScrollbackLines = -1;
   private tabScrollbackInput: HTMLInputElement;
   private browserLimitInput: HTMLInputElement;
@@ -201,6 +228,7 @@ export class App {
   private processUi: ProcessUi;
   private proxyUi: ProxyUi;
   private satelliteUi: SatelliteUi;
+  private portMappingUi: PortMappingUi;
   private browserLauncher: BrowserLauncher;
   private fileTransferUi: FileTransferUi;
   private ftBusyTimer: ReturnType<typeof setInterval> | null = null;
@@ -214,12 +242,13 @@ export class App {
         <div class="tab-bar-strip">
           <div class="tab-bar" role="tablist"></div>
           <div class="tab-bar-actions">
-            <button type="button" class="tab-action-btn ft-btn" title="文件传输" aria-label="文件传输">${TAB_ICON_TRANSFER}</button>
-            <button type="button" class="tab-action-btn proxy-btn" title="反代" aria-label="反代">${TAB_ICON_PROXY}</button>
-            <button type="button" class="tab-action-btn cron-btn" title="定时任务" aria-label="定时任务">${TAB_ICON_CRON}</button>
-            <button type="button" class="tab-action-btn services-btn" title="服务管理" aria-label="服务管理">${TAB_ICON_SERVICES}</button>
-            <button type="button" class="tab-action-btn process-btn" title="进程管理器" aria-label="进程管理器">${TAB_ICON_PROCESS}</button>
-            <button type="button" class="tab-action-btn satellite-btn" title="信标" aria-label="信标">${TAB_ICON_BEACON}</button>
+            <button type="button" class="tab-action-btn ft-btn" data-action="ft" draggable="true" title="文件传输" aria-label="文件传输">${TAB_ICON_TRANSFER}</button>
+            <button type="button" class="tab-action-btn proxy-btn" data-action="proxy" draggable="true" title="反代" aria-label="反代">${TAB_ICON_PROXY}</button>
+            <button type="button" class="tab-action-btn cron-btn" data-action="cron" draggable="true" title="定时任务" aria-label="定时任务">${TAB_ICON_CRON}</button>
+            <button type="button" class="tab-action-btn services-btn" data-action="services" draggable="true" title="服务管理" aria-label="服务管理">${TAB_ICON_SERVICES}</button>
+            <button type="button" class="tab-action-btn process-btn" data-action="process" draggable="true" title="进程管理器" aria-label="进程管理器">${TAB_ICON_PROCESS}</button>
+            <button type="button" class="tab-action-btn port-map-btn" data-action="port-map" draggable="true" title="端口映射" aria-label="端口映射">${TAB_ICON_PORTMAP}</button>
+            <button type="button" class="tab-action-btn satellite-btn" data-action="satellite" draggable="true" title="信标" aria-label="信标">${TAB_ICON_BEACON}</button>
             <button type="button" class="tab-action-btn settings-open-btn" title="设置" aria-label="设置">⚙</button>
             <button type="button" class="tab-action-btn logout-btn" title="退出登录" aria-label="退出登录">${TAB_ICON_LOGOUT}</button>
           </div>
@@ -382,6 +411,11 @@ export class App {
                     <span>隐藏标签栏</span>
                   </label>
                 </div>
+              </div>
+              <div class="settings-section">
+                <h4 class="settings-section-title">功能图标</h4>
+                <p class="ta-settings-hint">关闭开关后主界面不显示对应图标；「打开」可以直接进入该功能。</p>
+                <ul class="ta-settings-list"></ul>
               </div>
               <div class="settings-row settings-row-actions settings-basic-reset-row">
                 <span class="settings-card-hint">将外观与终端行为恢复为默认值</span>
@@ -571,6 +605,7 @@ export class App {
     this.processUi = new ProcessUi(this.root);
     this.proxyUi = new ProxyUi(this.root);
     this.satelliteUi = new SatelliteUi(this.root);
+    this.portMappingUi = new PortMappingUi(this.root);
     this.browserLauncher = new BrowserLauncher(this.root);
     this.fileTransferUi = new FileTransferUi(this.root);
     this.root.querySelector('.proxy-btn')?.addEventListener('click', () => {
@@ -588,6 +623,9 @@ export class App {
     this.root.querySelector('.satellite-btn')?.addEventListener('click', () => {
       this.satelliteUi.open();
     });
+    this.root.querySelector('.port-map-btn')?.addEventListener('click', () => {
+      this.portMappingUi.open();
+    });
     this.root.querySelector('.ft-btn')?.addEventListener('click', () => {
       this.fileTransferUi.open();
     });
@@ -600,6 +638,9 @@ export class App {
     this.bindLogout();
     this.bindSshPasswordPrompt();
     this.bindPickOverlay();
+    this.applyTabActionOrder();
+    this.bindTabActionDrag();
+    this.renderTabActionSettings();
 
     initStateSync((state, revision) => {
       this.applyRemoteState(state, revision);
@@ -698,6 +739,8 @@ export class App {
     next.hideHintBar = !!next.hideHintBar;
     next.hideTabBar = !!next.hideTabBar;
     next.visualStyle = next.visualStyle === 'gradient' ? 'gradient' : 'flat';
+    next.tabActionOrder = normalizeTabActionOrder(next.tabActionOrder);
+    next.hiddenTabActions = normalizeHiddenTabActions(next.hiddenTabActions);
     const theme = normalizeThemePalette(next);
     next.themeBackground = theme.background;
     next.themeUi = theme.ui;
@@ -713,6 +756,8 @@ export class App {
     const fingerprint = appStateFingerprint(next);
     this.state = next;
     this.applyTabBarPosition();
+    this.applyTabActionOrder();
+    this.renderTabActionSettings();
     this.applyChromeVisibility();
     this.applyVisualStyle();
     this.applyThemePalette();
@@ -1171,8 +1216,9 @@ export class App {
     for (const p of profiles) {
       const li = document.createElement('li');
       li.className = 'ssh-profile-item';
+      li.dataset.id = p.id;
       li.innerHTML = `
-        <span class="ssh-profile-badge" aria-hidden="true">SSH</span>
+        <span class="ssh-profile-badge ssh-drag" draggable="true" title="按住拖动排序" aria-hidden="true">SSH</span>
         <span class="ssh-profile-meta">
           <strong>${escapeHtml(p.name)}</strong>
           <small><code>${escapeHtml(p.username)}@${escapeHtml(p.host)}:${p.port}</code> · ${sshAuthTypeLabel(p)}</small>
@@ -1184,9 +1230,103 @@ export class App {
       `;
       li.querySelector('.ssh-edit')?.addEventListener('click', () => this.openSshForm('edit', p));
       li.querySelector('.ssh-del')?.addEventListener('click', () => {
-        void deleteSshProfile(p.id).then(() => this.refreshSshProfileList());
+        void (async () => {
+          const ok = await confirmAction({
+            title: '删除 SSH 连接',
+            message: `确定删除「${p.name}」吗？保存的密码/私钥也会一起删除。`,
+            confirmText: '删除',
+            danger: true,
+          });
+          if (!ok) return;
+          try {
+            await deleteSshProfile(p.id);
+            await this.refreshSshProfileList();
+          } catch (e) {
+            this.showAppToast(e instanceof Error ? e.message : '删除失败', true);
+          }
+        })();
       });
       this.sshProfileListEl.appendChild(li);
+    }
+    this.bindSshProfileDrag();
+  }
+
+  /** 按住前面的 SSH 徽标上下拖动排序，松手后保存 */
+  private bindSshProfileDrag(): void {
+    const list = this.sshProfileListEl;
+    const marker = document.createElement('li');
+    marker.className = 'ssh-profile-drop-marker';
+    marker.hidden = true;
+    let dragRow: HTMLElement | null = null;
+
+    const placeMarker = (clientY: number): void => {
+      if (!dragRow) return;
+      const rows = [...list.querySelectorAll<HTMLElement>('.ssh-profile-item')].filter(
+        (row) => row !== dragRow,
+      );
+      let before: HTMLElement | null = null;
+      for (const row of rows) {
+        const rect = row.getBoundingClientRect();
+        if (clientY < rect.top + rect.height / 2) {
+          before = row;
+          break;
+        }
+      }
+      if (before) list.insertBefore(marker, before);
+      else list.appendChild(marker);
+      marker.hidden = false;
+    };
+
+    for (const handle of list.querySelectorAll<HTMLElement>('.ssh-drag')) {
+      handle.addEventListener('dragstart', (ev) => {
+        const drag = ev as DragEvent;
+        dragRow = handle.closest('.ssh-profile-item') as HTMLElement | null;
+        if (!dragRow || !drag.dataTransfer) return;
+        drag.dataTransfer.effectAllowed = 'move';
+        drag.dataTransfer.setData('text/plain', dragRow.dataset.id ?? '');
+        dragRow.classList.add('ssh-profile-dragging');
+        list.insertBefore(marker, dragRow);
+        marker.hidden = true;
+      });
+      handle.addEventListener('dragend', () => {
+        dragRow?.classList.remove('ssh-profile-dragging');
+        marker.remove();
+        marker.hidden = true;
+        dragRow = null;
+      });
+    }
+
+    list.addEventListener('dragover', (ev) => {
+      if (!dragRow) return;
+      const drag = ev as DragEvent;
+      drag.preventDefault();
+      if (drag.dataTransfer) drag.dataTransfer.dropEffect = 'move';
+      placeMarker(drag.clientY);
+    });
+
+    list.addEventListener('drop', (ev) => {
+      if (!dragRow) return;
+      const drag = ev as DragEvent;
+      drag.preventDefault();
+      placeMarker(drag.clientY);
+      if (!marker.parentElement) return;
+      list.insertBefore(dragRow, marker);
+      marker.remove();
+      marker.hidden = true;
+      const order = [...list.querySelectorAll<HTMLElement>('.ssh-profile-item')]
+        .map((row) => row.dataset.id)
+        .filter((id): id is string => !!id);
+      void this.persistSshOrder(order);
+    });
+  }
+
+  private async persistSshOrder(order: string[]): Promise<void> {
+    try {
+      await reorderSshProfiles(order);
+      await this.refreshSshProfileList();
+    } catch (e) {
+      this.showAppToast(e instanceof Error ? e.message : '保存排序失败', true);
+      await this.refreshSshProfileList();
     }
   }
 
@@ -1621,7 +1761,7 @@ export class App {
       '.settings-theme-color',
     )) {
       this.paintColorSwatch(input);
-      const swatch = input.closest('label.settings-color-swatch');
+      const swatch = input.closest<HTMLLabelElement>('label.settings-color-swatch');
       swatch?.addEventListener('pointerdown', (ev) => {
         if (ev.button !== 0) return;
         ev.preventDefault();
@@ -1774,6 +1914,237 @@ export class App {
       if (!this.state.hideTabBar) return;
       scheduleHideTabBar();
     });
+  }
+
+  /** 按当前状态重排右上角功能图标（设置、退出保持在最右） */
+  private applyTabActionOrder(): void {
+    if (this.tabActionDragging) return;
+    const container = this.root.querySelector<HTMLElement>('.tab-bar-actions');
+    const anchor = container?.querySelector<HTMLElement>('.settings-open-btn');
+    if (!container || !anchor) return;
+    const order = this.state.tabActionOrder ?? DEFAULT_TAB_ACTION_ORDER;
+    const byKey = new Map<string, HTMLElement>();
+    for (const btn of container.querySelectorAll<HTMLElement>('[data-action]')) {
+      if (btn.dataset.action) byKey.set(btn.dataset.action, btn);
+    }
+    for (const key of order) {
+      const btn = byKey.get(key);
+      if (btn) container.insertBefore(btn, anchor);
+    }
+    for (const [key, btn] of byKey) {
+      if (!order.includes(key as TabActionKey)) container.insertBefore(btn, anchor);
+    }
+    const hidden = new Set(this.state.hiddenTabActions ?? []);
+    for (const [key, btn] of byKey) {
+      btn.hidden = hidden.has(key as TabActionKey);
+    }
+  }
+
+  /** 右上角功能图标左右拖动排序；设置/退出没有 data-action，不参与 */
+  private bindTabActionDrag(): void {
+    const container = this.root.querySelector<HTMLElement>('.tab-bar-actions');
+    if (!container) return;
+    const buttons = [...container.querySelectorAll<HTMLElement>('[data-action]')];
+    let dragBtn: HTMLElement | null = null;
+    let dropped = false;
+    const marker = document.createElement('div');
+    marker.className = 'tab-action-drop-marker';
+    marker.hidden = true;
+
+    const placeMarker = (clientX: number, clientY: number): void => {
+      if (!dragBtn) return;
+      const horizontal = getComputedStyle(container).flexDirection !== 'column';
+      const pos = horizontal ? clientX : clientY;
+      const others = [...container.querySelectorAll<HTMLElement>('[data-action]')].filter(
+        (btn) => btn !== dragBtn,
+      );
+      let before: HTMLElement | null = null;
+      for (const btn of others) {
+        const rect = btn.getBoundingClientRect();
+        const center = horizontal ? rect.left + rect.width / 2 : rect.top + rect.height / 2;
+        if (pos < center) {
+          before = btn;
+          break;
+        }
+      }
+      const anchor = container.querySelector('.settings-open-btn');
+      if (before) {
+        container.insertBefore(marker, before);
+        marker.hidden = false;
+      } else if (anchor) {
+        container.insertBefore(marker, anchor);
+        marker.hidden = false;
+      }
+    };
+
+    container.addEventListener(
+      'click',
+      (ev) => {
+        if (!this.tabActionDragging) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+      },
+      true,
+    );
+
+    for (const btn of buttons) {
+      btn.addEventListener('dragstart', (ev) => {
+        const drag = ev as DragEvent;
+        dragBtn = btn;
+        dropped = false;
+        this.tabActionDragging = true;
+        btn.classList.add('tab-action-dragging');
+        container.insertBefore(marker, btn);
+        marker.hidden = true;
+        if (!drag.dataTransfer) return;
+        drag.dataTransfer.effectAllowed = 'move';
+        drag.dataTransfer.setData('text/plain', btn.dataset.action ?? '');
+      });
+      btn.addEventListener('dragend', () => {
+        btn.classList.remove('tab-action-dragging');
+        marker.remove();
+        marker.hidden = true;
+        if (dropped) {
+          this.finishTabActionDrag();
+        } else {
+          this.tabActionDragging = false;
+        }
+        dragBtn = null;
+        dropped = false;
+      });
+    }
+
+    // 拖动过程中不移动源图标，避免它跟到鼠标下面把后续 dragover 截断；
+    // 松手时按指针位置一次性插入。
+    container.addEventListener('dragover', (ev) => {
+      if (!dragBtn) return;
+      const drag = ev as DragEvent;
+      drag.preventDefault();
+      if (drag.dataTransfer) drag.dataTransfer.dropEffect = 'move';
+      placeMarker(drag.clientX, drag.clientY);
+    });
+    container.addEventListener('drop', (ev) => {
+      if (!dragBtn) return;
+      const drag = ev as DragEvent;
+      drag.preventDefault();
+      placeMarker(drag.clientX, drag.clientY);
+      if (marker.parentElement) {
+        container.insertBefore(dragBtn, marker);
+        marker.remove();
+        marker.hidden = true;
+        dropped = true;
+      }
+    });
+  }
+
+  private finishTabActionDrag(): void {
+    const container = this.root.querySelector<HTMLElement>('.tab-bar-actions');
+    if (!container) {
+      this.tabActionDragging = false;
+      return;
+    }
+    const order = [...container.querySelectorAll<HTMLElement>('[data-action]')]
+      .map((btn) => btn.dataset.action)
+      .filter(
+        (key): key is TabActionKey =>
+          !!key && (TAB_ACTION_KEYS as readonly string[]).includes(key),
+      );
+    const normalized = normalizeTabActionOrder(order);
+    const changed = normalized.join() !== (this.state.tabActionOrder ?? []).join();
+    if (changed) {
+      this.state.tabActionOrder = normalized;
+      this.persistState();
+      this.renderTabActionSettings();
+    }
+    // 让紧随 dragend 的 click 被吞掉，避免拖动时误开面板
+    window.setTimeout(() => {
+      this.tabActionDragging = false;
+    }, 120);
+  }
+
+  private setTabActionHidden(key: TabActionKey, hidden: boolean): void {
+    const next = new Set(this.state.hiddenTabActions ?? []);
+    if (hidden) next.add(key);
+    else next.delete(key);
+    this.state.hiddenTabActions = normalizeHiddenTabActions([...next]);
+    this.applyTabActionOrder();
+    this.persistState();
+  }
+
+  /** 设置 → 基础设置里的功能图标列表：图标、名称、显示开关、打开 */
+  private renderTabActionSettings(): void {
+    const list = this.root.querySelector<HTMLElement>('.ta-settings-list');
+    if (!list) return;
+    const order = this.state.tabActionOrder ?? DEFAULT_TAB_ACTION_ORDER;
+    const hidden = new Set(this.state.hiddenTabActions ?? []);
+    list.innerHTML = order
+      .map((key) => {
+        const meta = TAB_ACTION_META[key];
+        if (!meta) return '';
+        const visible = !hidden.has(key);
+        return `
+          <li class="ta-settings-row" data-action="${key}" data-hidden="${visible ? 'false' : 'true'}">
+            <span class="ta-settings-icon" aria-hidden="true">${meta.icon}</span>
+            <span class="ta-settings-name">${meta.name}</span>
+            <label class="ta-switch" title="在主界面显示">
+              <input type="checkbox" class="ta-visible-toggle" ${visible ? 'checked' : ''} aria-label="在主界面显示${meta.name}" />
+              <span class="ta-switch-track" aria-hidden="true"></span>
+            </label>
+            <button type="button" class="btn-secondary ta-open-btn" title="打开${meta.name}">打开</button>
+          </li>`;
+      })
+      .join('');
+
+    for (const row of list.querySelectorAll<HTMLElement>('.ta-settings-row')) {
+      const key = row.dataset.action as TabActionKey;
+      const meta = TAB_ACTION_META[key];
+      if (!meta) continue;
+      const toggle = row.querySelector<HTMLInputElement>('.ta-visible-toggle');
+      toggle?.addEventListener('change', () => {
+        const visible = !!toggle.checked;
+        this.setTabActionHidden(key, !visible);
+        row.dataset.hidden = visible ? 'false' : 'true';
+        this.showAppToast(
+          visible ? `已显示「${meta.name}」图标` : `已隐藏「${meta.name}」图标`,
+          false,
+          1600,
+        );
+      });
+      row.querySelector('.ta-open-btn')?.addEventListener('click', () => {
+        this.openTabAction(key);
+      });
+    }
+  }
+
+  private openTabAction(key: TabActionKey): void {
+    // 先关设置弹层，避免功能弹层被设置盖住
+    this.root.querySelector<HTMLElement>('.settings-close')?.click();
+    switch (key) {
+      case 'ft':
+        this.fileTransferUi.open();
+        break;
+      case 'browser':
+        this.browserLauncher.open();
+        break;
+      case 'proxy':
+        this.proxyUi.open();
+        break;
+      case 'cron':
+        this.cronUi.open();
+        break;
+      case 'services':
+        this.serviceManagerUi.open();
+        break;
+      case 'process':
+        this.processUi.open();
+        break;
+      case 'port-map':
+        this.portMappingUi.open();
+        break;
+      case 'satellite':
+        this.satelliteUi.open();
+        break;
+    }
   }
 
   private persistState(): void {

@@ -155,7 +155,7 @@ beacon.exe
 环境变量只补充配置空缺项（优先级低于命令行参数）；`./beacon --help` 打印完整说明，`--version` 打印版本。
 
 首次运行生成的 id 会写进 `beacon.json`（稳定身份，重连/重启不变），之后在服务端面板能看到它，
-可为其配置双向端口映射；信标每次重连都会自动恢复全部启用的映射。
+可在主界面的「端口映射」面板里把它作为源设备或目标设备；信标每次重连都会自动恢复引用它的映射。
 
 ## 构建
 
@@ -192,7 +192,8 @@ glibc/NSS，静态单文件在任意 Linux 发行版都能跑。Windows 目标�
   （`caps` 是能力数组：`"update"` 在线更新、`"speed"` 测速）；
   双向 `ping`/`pong`（15s，60s 无动静判定离线）；服务端下发
   `listen {id,addr,port,target_addr,target_port}` / `unlisten {id}`，信标回
-  `listen_ack {id,ok,error?}`；
+  `listen_ack {id,ok,error?}`。`target_*` 只用于旧版信标填 OPEN 的 addr/port；
+  新版服务端按 OPEN 里的 `mapping` id 查找映射并决定真正目标（所以信标可以 → 信标）；
   命令行标签用 `shell {id,cols,rows}` 开一个 pty shell、`shell_resize {id,cols,rows}`
   调整尺寸，信标回 `shell_ack {id,ok,error?}`。
   在线更新：服务端发 `update_begin {id,size,ext,bin}`，随后用二进制帧 `type=4` 推送压缩包字节，
@@ -203,14 +204,15 @@ glibc/NSS，静态单文件在任意 Linux 发行版都能跑。Windows 目标�
   tx 方向信标用二进制帧 `type=5` 持续发送数据，服务端每 100ms 回 `speed_ack {id,bytes}`，
   信标按回执把在途字节控制在窗口内（窗口随实测峰值速率自适应，256KB–16MB）。
 - 二进制帧（端口映射 / shell 数据流）：`[0x8b][type][streamId u32le][payload]`
-  - `1` = OPEN，payload 为 JSON `{"addr","port"}`，收到方拨号目标；
+  - `1` = OPEN，payload 为 JSON `{"addr","port","mapping"}`；服务端收到信标发起的
+    OPEN 时按 `mapping` 查找映射，信标发起的 `addr/port` 仅作兼容；
   - `2` = DATA，payload 为原始字节（shell 流里就是终端输入/输出）；
   - `3` = CLOSE（shell 流里表示会话结束/要求关闭；在线更新里表示“包传完了”）；
   - `4` = UPDATE 数据（在线更新时，服务端推给信标的更新包字节）；
   - `5` = SPEED 数据（测速专用，payload 只是填充字节，信标/服务端只计数不落盘）。
 - streamId：拨号发起方分配，服务端用奇数、信标用偶数，避免冲突。
-- 背压：两端都是阻塞式读写，链路任一段变慢会自然传导到对端（WS send 缓冲 /
-  TCP 接收缓冲），无需显式窗口。
+- 背压：本机 / SSH 端用 socket pause/resume；信标 ↔ 信标的桥接在服务端做
+  有界队列（单方向 8MB，超限断开），WS 发送缓冲到高水位时暂停本机侧读取。
 
 ## 目录
 

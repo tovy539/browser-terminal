@@ -16,7 +16,9 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +26,9 @@
 #include <string>
 #include <system_error>
 #include <vector>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 #if !defined(_WIN32)
 #include <ctime>
 #if defined(__linux__)
@@ -141,8 +146,44 @@ class Socket {
 // ---------------------------------------------------------------------------
 
 inline bool waitReadable(sock_t fd, int timeoutMs);
+inline bool waitWritable(sock_t fd, int timeoutMs);
 
 namespace dns {
+
+/** 读取毫秒级环境变量，限制在 [lo, hi]；非法值用默认值 */
+inline int envMs(const char* name, int fallback, int lo, int hi) {
+  const char* raw = std::getenv(name);
+  if (!raw || !*raw) return fallback;
+  char* end = nullptr;
+  const long v = std::strtol(raw, &end, 10);
+  if (end == raw) return fallback;
+  return static_cast<int>(std::max<long>(lo, std::min<long>(hi, v)));
+}
+
+/** 一次 DNS 并发查询的总等待时间 */
+inline int timeoutMs() {
+  static const int v = envMs("BEACON_DNS_TIMEOUT_MS", 1000, 200, 5000);
+  return v;
+}
+
+/** TCP 连接超时，避免旧缓存 IP 不可达时卡系统默认超时 */
+inline int connectTimeoutMs() {
+  static const int v = envMs("BEACON_CONNECT_TIMEOUT_MS", 4000, 500, 30000);
+  return v;
+}
+
+/** Termux/Android：musl 的 getaddrinfo 不可靠，优先走自带 UDP DNS */
+inline bool preferCustomDns() {
+#ifndef _WIN32
+  const char* prefix = std::getenv("PREFIX");
+  if (prefix && std::strstr(prefix, "com.termux")) return true;
+  if (::access("/system/bin/getprop", X_OK) == 0 &&
+      ::access("/etc/resolv.conf", R_OK) != 0) {
+    return true;
+  }
+#endif
+  return false;
+}
 
 inline std::string& overrideSpec() {
   static std::string spec;
@@ -217,6 +258,8 @@ inline void readResolvConf(std::vector<std::string>& out) {
 /** Android/Termux：DNS 在系统属性里（getprop net.dns1…）。桌面 Linux 上 getprop 不存在，忽略即可 */
 inline void readAndroidProps(std::vector<std::string>& out) {
 #if !defined(_WIN32)
+  // 桌面 Linux 上没必要为 4 个属性反复 fork getprop
+  if (::access("/system/bin/getprop", X_OK) != 0 && std::getenv("PREFIX") == nullptr) return;
   // Termux 的 PATH 里一般没有 /system/bin，所以先用绝对路径再用裸命令名
   for (const char* prop : {"net.dns1", "net.dns2", "net.dns3", "net.dns4"}) {
     for (const char* tool : {"/system/bin/getprop", "getprop"}) {
@@ -263,6 +306,76 @@ inline bool looksLikeIpv4(const std::string& s) {
   return dots == 3;
 }
 
+/** 上次成功解析的 IP 缓存，放在 $HOME/.beacon-dns-cache；下次启动直接连，失败再走 DNS */
+inline std::string cachePath() {
+  const char* env = std::getenv("BEACON_DNS_CACHE");
+  if (env && *env) return env;
+#ifdef _WIN32
+  const char* home = std::getenv("USERPROFILE");
+  const char sep = '\\';
+#else
+  const char* home = std::getenv("HOME");
+  const char sep = '/';
+#endif
+  if (!home || !*home) return "";
+  return std::string(home) + sep + ".beacon-dns-cache";
+}
+
+inline bool recall(const std::string& host, std::string& ip) {
+  const std::string path = cachePath();
+  if (path.empty()) return false;
+  FILE* f = std::fopen(path.c_str(), "r");
+  if (!f) return false;
+  char line[512];
+  bool found = false;
+  while (std::fgets(line, sizeof(line), f)) {
+    std::string s(line);
+    const size_t eq = s.find('=');
+    if (eq == std::string::npos) continue;
+    std::string h = s.substr(0, eq);
+    std::string a = s.substr(eq + 1);
+    while (!a.empty() && (a.back() == '\n' || a.back() == '\r' || a.back() == ' ')) a.pop_back();
+    if (h == host && looksLikeIpv4(a)) {
+      ip = a;
+      found = true;
+      break;
+    }
+  }
+  std::fclose(f);
+  return found;
+}
+
+inline void remember(const std::string& host, const std::string& ip) {
+  if (!looksLikeIpv4(ip)) return;
+  const std::string path = cachePath();
+  if (path.empty()) return;
+  std::vector<std::string> lines;
+  FILE* in = std::fopen(path.c_str(), "r");
+  if (in) {
+    char line[512];
+    while (std::fgets(line, sizeof(line), in)) {
+      std::string s(line);
+      const size_t eq = s.find('=');
+      if (eq != std::string::npos && s.substr(0, eq) == host) continue;
+      lines.push_back(s);
+    }
+    std::fclose(in);
+  }
+  lines.push_back(host + "=" + ip + "\n");
+  const std::string tmp = path + ".tmp";
+  FILE* out = std::fopen(tmp.c_str(), "w");
+  if (!out) return;
+  for (const auto& line : lines) std::fputs(line.c_str(), out);
+  std::fclose(out);
+#ifdef _WIN32
+  std::remove(path.c_str());
+  std::rename(tmp.c_str(), path.c_str());
+#else
+  ::chmod(tmp.c_str(), 0600);
+  std::rename(tmp.c_str(), path.c_str());
+#endif
+}
+
 /** 组一个 A 查询报文 */
 inline std::vector<uint8_t> buildQuery(const std::string& host, uint16_t id) {
   std::vector<uint8_t> q;
@@ -271,7 +384,9 @@ inline std::vector<uint8_t> buildQuery(const std::string& host, uint16_t id) {
   q.push_back(0x01);  // RD
   q.push_back(0x00);
   q.push_back(0x00); q.push_back(0x01);  // QDCOUNT=1
-  q.push_back(0); q.push_back(0); q.push_back(0); q.push_back(0);  // AN/NS/AR
+  q.push_back(0); q.push_back(0);  // ANCOUNT=0
+  q.push_back(0); q.push_back(0);  // NSCOUNT=0
+  q.push_back(0); q.push_back(0);  // ARCOUNT=0
   size_t start = 0;
   while (start <= host.size()) {
     const size_t dot = host.find('.', start);
@@ -326,6 +441,96 @@ inline bool parseAnswer(const std::vector<uint8_t>& r, uint16_t id, std::string&
     }
     p += rdlen;
   }
+  return false;
+}
+
+/** 并发询问所有候选 DNS，取最先返回的有效 A 记录；总等待 timeoutMs */
+inline bool queryAll(const std::vector<std::string>& servers, const std::string& host,
+                     std::string& ip, int timeoutMs) {
+  const uint16_t id = static_cast<uint16_t>((static_cast<unsigned>(std::time(nullptr)) ^
+                                             static_cast<unsigned>(host.size() * 7919u)) &
+                                            0xffff);
+  const std::vector<uint8_t> q = buildQuery(host, id);
+  if (q.empty()) return false;
+
+  struct Pending {
+    sock_t fd;
+    std::string server;
+  };
+  std::vector<Pending> pending;
+  for (const auto& server : servers) {
+    if (!looksLikeIpv4(server)) continue;
+    sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(53);
+    if (::inet_pton(AF_INET, server.c_str(), &addr.sin_addr) != 1) continue;
+    sock_t fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd == kInvalid) continue;
+    markCloseOnExec(fd);
+    if (::sendto(fd, reinterpret_cast<const char*>(q.data()), static_cast<int>(q.size()), 0,
+                 reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) > 0) {
+      pending.push_back({fd, server});
+    } else {
+      closeSock(fd);
+    }
+  }
+  if (pending.empty()) return false;
+
+  auto closeAll = [&pending]() {
+    for (const auto& p : pending) closeSock(p.fd);
+    pending.clear();
+  };
+
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(std::max(1, timeoutMs));
+  while (!pending.empty()) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          deadline - std::chrono::steady_clock::now())
+                          .count();
+    if (left <= 0) break;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    int maxfd = 0;
+    for (const auto& p : pending) {
+      FD_SET(p.fd, &rfds);
+      maxfd = std::max(maxfd, static_cast<int>(p.fd));
+    }
+    timeval tv;
+    tv.tv_sec = static_cast<long>(left / 1000);
+    tv.tv_usec = static_cast<long>((left % 1000) * 1000);
+#ifdef _WIN32
+    const int rc = ::select(0, &rfds, nullptr, nullptr, &tv);
+#else
+    const int rc = ::select(maxfd + 1, &rfds, nullptr, nullptr, &tv);
+#endif
+    if (rc < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (rc == 0) break;
+    for (size_t i = 0; i < pending.size();) {
+      if (!FD_ISSET(pending[i].fd, &rfds)) {
+        ++i;
+        continue;
+      }
+      std::vector<uint8_t> resp(2048);
+      const int n = static_cast<int>(
+          ::recv(pending[i].fd, reinterpret_cast<char*>(resp.data()),
+                 static_cast<int>(resp.size()), 0));
+      if (n > 0) {
+        resp.resize(static_cast<size_t>(n));
+        if (parseAnswer(resp, id, ip)) {
+          lastGood() = pending[i].server;
+          closeAll();
+          return true;
+        }
+      }
+      closeSock(pending[i].fd);
+      pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+  }
+  closeAll();
   return false;
 }
 
@@ -388,9 +593,8 @@ inline bool extractIpv4(const std::string& text, std::string& ip) {
 inline bool resolveViaShell(const std::string& host, std::string& ip) {
 #if !defined(_WIN32)
   const std::string cmds[] = {
-      "ping -c 1 -W 2 " + host,
+      "ping -c 1 -W 1 " + host,
       "getent hosts " + host,
-      "nslookup " + host,
   };
   for (const auto& cmd : cmds) {
     FILE* f = popen((cmd + " 2>/dev/null").c_str(), "r");
@@ -413,13 +617,14 @@ inline bool resolve(const std::string& host, std::string& ip, std::string& err) 
   }
   if (lookupOverride(host, ip)) return true;
   std::vector<std::string> servers = collectServers();
+  std::vector<std::string> unique;
   for (const auto& srv : servers) {
     if (!looksLikeIpv4(srv)) continue;
-    if (queryOne(srv, host, ip)) {
-      lastGood() = srv;
-      return true;
+    if (std::find(unique.begin(), unique.end(), srv) == unique.end()) {
+      unique.push_back(srv);
     }
   }
+  if (queryAll(unique, host, ip, timeoutMs())) return true;
   // 最后再借系统命令（Termux 的 ping/getent 走 bionic，能解析）
   if (resolveViaShell(host, ip)) return true;
   err = "DNS 查询无响应";
@@ -429,56 +634,130 @@ inline bool resolve(const std::string& host, std::string& ip, std::string& err) 
 }  // namespace dns
 
 /** 解析 host:port，返回第一个可用地址；失败抛异常 */
+inline bool addrToIpv4(const sockaddr* sa, std::string& ip) {
+  if (sa->sa_family != AF_INET) return false;
+  char buf[INET_ADDRSTRLEN];
+  const auto* sin = reinterpret_cast<const sockaddr_in*>(sa);
+  if (!::inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) return false;
+  ip = buf;
+  return true;
+}
+
+/** 带超时的 TCP 连接：POSIX 用非阻塞 connect + select，避免旧 IP 卡系统默认超时 */
+inline sock_t connectAddress(const sockaddr* addr, int len, int timeoutMs) {
+  sock_t fd = ::socket(addr->sa_family, SOCK_STREAM, IPPROTO_TCP);
+  if (fd == kInvalid) return kInvalid;
+  markCloseOnExec(fd);
+#ifdef _WIN32
+  if (::connect(fd, addr, static_cast<int>(len)) != 0) {
+    closeSock(fd);
+    return kInvalid;
+  }
+#else
+  const int flags = ::fcntl(fd, F_GETFL, 0);
+  if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    closeSock(fd);
+    return kInvalid;
+  }
+  const int rc = ::connect(fd, addr, static_cast<socklen_t>(len));
+  if (rc != 0) {
+    const int err = errno;
+    if (err != EINPROGRESS && err != EWOULDBLOCK) {
+      closeSock(fd);
+      return kInvalid;
+    }
+    if (!waitWritable(fd, timeoutMs)) {
+      closeSock(fd);
+      return kInvalid;
+    }
+    int soerr = 0;
+    socklen_t slen = sizeof(soerr);
+    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) != 0 || soerr != 0) {
+      closeSock(fd);
+      return kInvalid;
+    }
+  }
+  ::fcntl(fd, F_SETFL, flags);
+#endif
+  setNoDelay(fd);
+  setKeepAlive(fd);
+  return fd;
+}
+
 inline sock_t connect(const std::string& host, int port) {
+  const int timeout = dns::connectTimeoutMs();
+  const std::string service = std::to_string(port);
+
+  auto connectIpv4 = [&](const std::string& ip, int ms) -> sock_t {
+    sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (::inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) return kInvalid;
+    return connectAddress(reinterpret_cast<sockaddr*>(&addr), static_cast<int>(sizeof(addr)), ms);
+  };
+
+  // 用户显式 --resolve 最优先，其次是上次成功解析的 IP；连接失败再走 DNS。
+  std::string ip;
+  if (!dns::looksLikeIpv4(host)) {
+    if (dns::lookupOverride(host, ip)) {
+      const sock_t fd = connectIpv4(ip, timeout);
+      if (fd != kInvalid) return fd;
+    }
+    if (dns::recall(host, ip)) {
+      const sock_t fd = connectIpv4(ip, std::min(timeout, 2000));
+      if (fd != kInvalid) return fd;
+    }
+  }
+
+  std::string why;
+  auto tryDns = [&]() -> sock_t {
+    std::string resolved;
+    if (!dns::resolve(host, resolved, why)) return kInvalid;
+    const sock_t fd = connectIpv4(resolved, timeout);
+    if (fd != kInvalid) dns::remember(host, resolved);
+    return fd;
+  };
+
+  // Termux 上 musl 的 getaddrinfo 经常直接失败，先走自带 DNS，省掉一次等待。
+  const bool usedCustomFirst = dns::preferCustomDns();
+  if (usedCustomFirst) {
+    const sock_t fd = tryDns();
+    if (fd != kInvalid) return fd;
+  }
+
   struct addrinfo hints;
   std::memset(&hints, 0, sizeof(hints));
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
   hints.ai_protocol = IPPROTO_TCP;
   struct addrinfo* res = nullptr;
-  std::string service = std::to_string(port);
-  int rc = getaddrinfo(host.c_str(), service.c_str(), &hints, &res);
-  if (rc != 0 || !res) {
-    // 静态 musl 只认 /etc/resolv.conf；Android/Termux 没有这个文件，走自带 DNS 兜底
-    std::string ip;
-    std::string why;
-    if (dns::resolve(host, ip, why)) {
-      sockaddr_in addr;
-      std::memset(&addr, 0, sizeof(addr));
-      addr.sin_family = AF_INET;
-      addr.sin_port = htons(static_cast<uint16_t>(port));
-      if (::inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) == 1) {
-        sock_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (fd != kInvalid) {
-          markCloseOnExec(fd);
-          if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
-            setNoDelay(fd);
-            setKeepAlive(fd);
-            return fd;
-          }
-          closeSock(fd);
-        }
+  const int rc = getaddrinfo(host.c_str(), service.c_str(), &hints, &res);
+  if (rc == 0 && res) {
+    for (auto* p = res; p; p = p->ai_next) {
+      const sock_t fd = connectAddress(p->ai_addr, static_cast<int>(p->ai_addrlen), timeout);
+      if (fd != kInvalid) {
+        std::string numeric;
+        if (addrToIpv4(p->ai_addr, numeric)) dns::remember(host, numeric);
+        freeaddrinfo(res);
+        return fd;
       }
     }
-    throw std::runtime_error(
-        "解析地址失败: " + host + (rc != 0 ? gai_strerror(rc) : "") + "（" + why + "）\n" +
-        "  提示：Android/Termux 没有 /etc/resolv.conf，可用 --dns 223.5.5.5 指定 DNS，\n" +
-        "        或用 --resolve " + host + "=服务器IP 直接指定地址");
+    freeaddrinfo(res);
   }
-  sock_t fd = kInvalid;
-  for (auto* p = res; p; p = p->ai_next) {
-    fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-    if (fd == kInvalid) continue;
-    markCloseOnExec(fd);
-    if (::connect(fd, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) break;
-    closeSock(fd);
-    fd = kInvalid;
+
+  if (!usedCustomFirst) {
+    const sock_t fd = tryDns();
+    if (fd != kInvalid) return fd;
   }
-  freeaddrinfo(res);
-  if (fd == kInvalid) throw std::runtime_error("连接 " + host + ":" + service + " 失败");
-  setNoDelay(fd);
-  setKeepAlive(fd);
-  return fd;
+
+  std::string detail;
+  if (rc != 0) detail = std::string(": ") + gai_strerror(rc);
+  if (!why.empty()) detail += "（" + why + "）";
+  throw std::runtime_error(
+      "解析/连接 " + host + ":" + service + " 失败" + detail + "\n" +
+      "  提示：可设 BEACON_DNS_TIMEOUT_MS 降低 DNS 等待，或用 --dns 223.5.5.5 / "
+      "--resolve " + host + "=服务器IP 直接指定");
 }
 
 inline long long recvSome(sock_t fd, void* buf, size_t len) {

@@ -39,6 +39,20 @@ export type TabBarPosition = 'top' | 'bottom' | 'left' | 'right';
 /** 界面视觉：纯色（默认）或全局渐变 */
 export type VisualStyle = 'flat' | 'gradient';
 
+/** 右上角可拖动排序的功能图标（设置、退出不在其中） */
+export const TAB_ACTION_KEYS = [
+  'ft',
+  'browser',
+  'proxy',
+  'cron',
+  'services',
+  'process',
+  'port-map',
+  'satellite',
+] as const;
+export type TabActionKey = (typeof TAB_ACTION_KEYS)[number];
+export const DEFAULT_TAB_ACTION_ORDER: TabActionKey[] = [...TAB_ACTION_KEYS];
+
 export interface AppState {
   tabs: TabState[];
   activeTabId: string;
@@ -59,4 +73,8 @@ export interface AppState {
   themeUi: string;
   /** 全局文字色 */
   themeText: string;
+  /** 右上角功能图标的顺序（设置、退出固定在最右） */
+  tabActionOrder: TabActionKey[];
+  /** 在主界面隐藏的功能图标（设置、退出不在此列） */
+  hiddenTabActions: TabActionKey[];
 }

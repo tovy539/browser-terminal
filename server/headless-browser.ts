@@ -148,6 +148,13 @@ class Cdp {
 
   constructor(url: string) {
     this.ws = new WebSocket(url, { perMessageDeflate: false, maxPayload: 64 * 1024 * 1024 });
+    // 常驻的 error 兜底：ready() 里的 once('error') 在连接建立后就失效了，
+    // 之后 Chrome 断线/发坏帧仍可能 emit('error')，没有监听器会把整个服务带崩。
+    this.ws.on('error', (err) => {
+      this.closed = true;
+      for (const { reject } of this.pending.values()) reject(err);
+      this.pending.clear();
+    });
   }
 
   ready(): Promise<void> {
@@ -336,14 +343,28 @@ export async function exportSessionCookies(id: string): Promise<Json[] | null> {
   const session = sessions.get(id);
   if (!session) return null;
   const cdp = session.cdp;
-  // 浏览器级 Storage.getCookies：直接返回默认上下文里的所有 cookie
+
+  // 优先用页面级 Network.getAllCookies：它会返回当前浏览器上下文里的所有 cookie，
+  // 实测比浏览器级 Storage.getCookies 可靠（后者在某些版本/上下文下会返回空数组）。
+  if (session.pageSession) {
+    try {
+      const res = await cdp.send('Network.getAllCookies', {}, session.pageSession);
+      const cookies = (res as Json).cookies;
+      if (Array.isArray(cookies) && cookies.length > 0) return cookies as Json[];
+    } catch {
+      /* 继续尝试下面的 Storage 命令 */
+    }
+  }
+
+  // 浏览器级 Storage.getCookies：作为补充/兜底
   try {
     const res = await cdp.send('Storage.getCookies');
     const cookies = (res as Json).cookies;
-    if (Array.isArray(cookies)) return cookies as Json[];
+    if (Array.isArray(cookies) && cookies.length > 0) return cookies as Json[];
   } catch {
     // 老版本 Chrome 不支持浏览器级 Storage 命令，走下面的兜底
   }
+
   // 兜底：临时开一个空白页目标，用页面级 Network.getAllCookies
   let targetId = '';
   try {

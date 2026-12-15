@@ -478,6 +478,16 @@ interface ToolCall {
 }
 
 agentWss.on('connection', (ws: WebSocket) => {
+  // bt_agent 传来的帧不一定是合法 UTF-8（例如工具结果里含二进制字节）。
+  // ws 对这种情况会 emit('error')；没有监听器时 Node 会当成未捕获异常直接退出整个服务。
+  ws.on('error', () => {
+    try {
+      ws.terminate();
+    } catch {
+      /* ignore */
+    }
+  });
+
   let abort: AbortController | null = null;
   let activeId = '';
 

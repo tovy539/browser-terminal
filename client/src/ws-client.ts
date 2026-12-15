@@ -98,10 +98,16 @@ export class TerminalSocket {
       }
     };
 
-    this.ws.onclose = () => {
+    this.ws.onclose = (ev) => {
       this.stopKeepalive();
       this.ws = null;
       if (this.openedOnce && !this.closedByUser) this.emitState(false);
+      if (ev.code === 4001) {
+        // 登录令牌到期：服务端主动关闭，刷新回登录页
+        this.closedByUser = true;
+        location.reload();
+        return;
+      }
       if (this.closedByUser) return;
       if (!this.reconnectTimer) {
         this.reconnectTimer = setTimeout(() => {

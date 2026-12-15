@@ -17,7 +17,6 @@ import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -32,7 +31,6 @@ const distDir = path.join(rootDir, 'satellite', 'dist');
 fs.mkdirSync(dataDir, { recursive: true });
 
 const TOKEN_FILE = path.join(dataDir, 'satellite-token.txt');
-const MAPPINGS_FILE = path.join(dataDir, 'satellite-mappings.json');
 const SATELLITES_FILE = path.join(dataDir, 'satellites.json');
 const INVITES_FILE = path.join(dataDir, 'satellite-invites.json');
 
@@ -53,7 +51,6 @@ export interface SatelliteView {
   connected: boolean;
   connected_at: string | null;
   last_seen_at: string | null;
-  mappings: number;
   /** 信标程序是否支持命令行标签（1.1.0 起） */
   shell: boolean;
   /** 在线更新：服务端的信标程序比这台信标新时 needed=true */
@@ -192,49 +189,35 @@ export function beaconPauseFile(satelliteId: string, streamId: number, paused: b
   sendJson(conn, { type: 'file_flow', id: streamId, paused });
 }
 
-export type MappingDirection = 'reverse' | 'forward';
-
-/** reverse: 卫星的端口映射到服务端（服务端监听，像 ssh -R）
- *  forward: 服务端的端口映射到卫星设备（卫星监听，像 ssh -L） */
-export interface MappingView {
-  id: string;
-  satellite_id: string;
-  name: string;
-  direction: MappingDirection;
-  bind_addr: string;
-  bind_port: number;
-  target_addr: string;
-  target_port: number;
-  enabled: boolean;
-  /** 运行时状态：监听是否就绪 / 最近错误 */
-  status: 'stopped' | 'listening' | 'waiting' | 'error';
-  error: string | null;
-  active_streams: number;
-  /** 所属信标的显示名（查不到时给占位文字） */
-  satellite_name: string;
-  /** 所属信标已经不存在（信标被解除绑定/换了 id）——这条映射永远不会生效 */
-  orphan: boolean;
+/** 信标侧的一条数据通道：服务端 → 信标（服务端发起 OPEN）或信标 → 服务端（信标发起 OPEN）。
+ *  端口映射的桥接逻辑在 port-mappings.ts，satellite.ts 只负责按 streamId 收发帧。 */
+export interface BeaconTunnel {
+  readonly id: number;
+  readonly satelliteId: string;
+  /** 写入数据；返回 false 表示发送缓冲已到高水位，调用方应暂停对端 */
+  write(data: Buffer): boolean;
+  /** 当前 WS 发送缓冲字节数（用于判断何时恢复） */
+  bufferedAmount(): number;
+  close(): void;
+  onData(cb: (chunk: Buffer) => void): void;
+  onClose(cb: () => void): void;
 }
 
-interface MappingRecord {
-  id: string;
+/** 信标主动发来 OPEN：服务端据此创建一条隧道，交给端口映射层决定目标 */
+export interface BeaconOpenRequest {
   satelliteId: string;
-  name: string;
-  direction: MappingDirection;
-  bindAddr: string;
-  bindPort: number;
-  targetAddr: string;
-  targetPort: number;
-  enabled: boolean;
+  mappingId: string;
+  addr: string;
+  port: number;
+  tunnel: BeaconTunnel;
 }
 
-interface Stream {
+interface TunnelRecord {
   id: number;
   satelliteId: string;
-  socket: net.Socket;
-  /** 本地监听的 mapping id（反向映射用） */
-  mappingId: string | null;
-  paused: boolean;
+  dataCb: ((chunk: Buffer) => void) | null;
+  closeCb: (() => void) | null;
+  closed: boolean;
 }
 
 interface SatelliteConn {
@@ -249,7 +232,8 @@ interface SatelliteConn {
   ws: WebSocket;
   connectedAt: number;
   lastSeen: number;
-  streams: Map<number, Stream>;
+  /** 端口映射通道（streamId → 隧道） */
+  tunnels: Map<number, TunnelRecord>;
   /** 信标命令行标签的 shell 流（服务端 → 信标 pty） */
   shells: Map<number, ShellStream>;
   /** 信标命令行的文件流（bt_upload / bt_download） */
@@ -258,7 +242,6 @@ interface SatelliteConn {
   updates: Map<number, UpdateStream>;
   /** 信标在 hello 里声明的能力（如 update） */
   caps: string[];
-  listeners: Map<string, net.Server>;
   nextStreamId: number;
   pingTimer: ReturnType<typeof setInterval> | null;
   /** 正在等 pong 的测响应探针（一次只发一个，避免 pong 对不上号） */
@@ -358,23 +341,6 @@ function nextKnownOrder(): number {
 function saveKnown(): void {
   const list = [...known.values()].sort((a, b) => b.last_seen - a.last_seen);
   fs.writeFileSync(SATELLITES_FILE, JSON.stringify(list, null, 2));
-}
-
-function loadMappings(): MappingRecord[] {
-  try {
-    const raw = JSON.parse(fs.readFileSync(MAPPINGS_FILE, 'utf8')) as MappingRecord[];
-    if (Array.isArray(raw)) return raw.filter((m) => m && typeof m.id === 'string');
-  } catch {
-    /* 首次运行 */
-  }
-  return [];
-}
-
-let mappings = loadMappings();
-
-
-function saveMappings(): void {
-  fs.writeFileSync(MAPPINGS_FILE, JSON.stringify(mappings, null, 2));
 }
 
 // ---------------------------------------------------------------------------
@@ -498,12 +464,64 @@ function consumeInvite(code: string): InviteRecord | undefined {
 
 const conns = new Map<string, SatelliteConn>();
 const viewers = new Set<WebSocket>();
-/** 每个 mapping 的运行时状态 */
-const mappingStatus = new Map<string, { status: MappingView['status']; error: string | null }>();
-/** 每条流的暂停计数（只用于展示） */
-const mappingStreams = new Map<string, number>();
-/** 信标重启后重发 listen / 重试监听的计数（端口被旧进程占着时用） */
-const listenRetries = new Map<string, number>();
+
+/** 端口映射层关心信标上下线/解绑，但不希望 satellite.ts 反过来依赖它 */
+interface SatelliteLifecycleHooks {
+  online?: (satelliteId: string) => void;
+  offline?: (satelliteId: string) => void;
+  removed?: (satelliteId: string) => void;
+}
+let lifecycleHooks: SatelliteLifecycleHooks = {};
+
+export function setSatelliteLifecycleHooks(hooks: SatelliteLifecycleHooks): void {
+  lifecycleHooks = hooks;
+}
+
+export interface BeaconListenAck {
+  satelliteId: string;
+  mappingId: string;
+  ok: boolean;
+  error: string | null;
+}
+let listenAckHandler: ((ack: BeaconListenAck) => void) | null = null;
+
+export function setBeaconListenAckHandler(fn: ((ack: BeaconListenAck) => void) | null): void {
+  listenAckHandler = fn;
+}
+
+/** 让某台信标在 bindAddr:bindPort 上监听；target* 只用于旧版信标填 OPEN 的 addr/port，
+ *  新版服务端实际按 mapping id 路由。 */
+export function beaconListen(
+  satelliteId: string,
+  mappingId: string,
+  bindAddr: string,
+  bindPort: number,
+  targetAddr: string,
+  targetPort: number,
+): boolean {
+  const conn = conns.get(satelliteId);
+  if (!conn || conn.closed || conn.ws.readyState !== WebSocket.OPEN) return false;
+  sendJson(conn, {
+    type: 'listen',
+    id: mappingId,
+    addr: bindAddr,
+    port: bindPort,
+    target_addr: targetAddr,
+    target_port: targetPort,
+  });
+  return true;
+}
+
+export function beaconUnlisten(satelliteId: string, mappingId: string): void {
+  const conn = conns.get(satelliteId);
+  if (!conn || conn.closed) return;
+  sendJson(conn, { type: 'unlisten', id: mappingId });
+}
+
+export function isSatelliteOnline(satelliteId: string): boolean {
+  const conn = conns.get(satelliteId);
+  return Boolean(conn && !conn.closed && conn.ws.readyState === WebSocket.OPEN);
+}
 
 export function addViewer(ws: WebSocket): void {
   viewers.add(ws);
@@ -518,18 +536,16 @@ function sendSatelliteState(ws: WebSocket): void {
     JSON.stringify({
       type: 'satellite_state',
       satellites: listSatellites(),
-      mappings: listMappings(),
       invites: listInvites(),
     }),
   );
 }
 
-/** 广播给网页端（卫星上下线、映射变化） */
-function broadcastSatellite(): void {
+/** 广播给网页端（卫星上下线等） */
+export function broadcastSatellite(): void {
   const payload = JSON.stringify({
     type: 'satellite_state',
     satellites: listSatellites(),
-    mappings: listMappings(),
     invites: listInvites(),
   });
   for (const ws of viewers) if (ws.readyState === WebSocket.OPEN) ws.send(payload);
@@ -752,60 +768,6 @@ function iso(ms: number | null): string | null {
   return ms ? new Date(ms).toISOString() : null;
 }
 
-function mappingView(m: MappingRecord): MappingView {
-  const rt = mappingStatus.get(m.id);
-  const rec = known.get(m.satelliteId);
-  const orphan = !rec;
-  return {
-    id: m.id,
-    satellite_id: m.satelliteId,
-    name: m.name,
-    direction: m.direction,
-    bind_addr: m.bindAddr,
-    bind_port: m.bindPort,
-    target_addr: m.targetAddr,
-    target_port: m.targetPort,
-    enabled: m.enabled,
-    status: orphan ? 'stopped' : rt?.status ?? (m.enabled ? 'waiting' : 'stopped'),
-    error: orphan ? '所属信标已不存在' : rt?.error ?? null,
-    active_streams: mappingStreams.get(m.id) ?? 0,
-    satellite_name: rec ? (rec.displayName ?? '').trim() || rec.name : '（已不存在的信标）',
-    orphan,
-  };
-}
-
-/**
- * 端口冲突检查：只有"所属信标还在"的映射才真正会去监听这个端口。
- * 孤儿映射（信标已被解除绑定 / 换了 id）永远连不上，不该继续占着端口号，
- * 否则用户会看到"端口已被占用"但 ss 里根本没有监听。
- */
-function findPortConflict(
-  bindAddr: string,
-  bindPort: number,
-  excludeId?: string,
-): MappingRecord | undefined {
-  return mappings.find(
-    (m) =>
-      m.id !== excludeId &&
-      m.bindAddr === bindAddr &&
-      m.bindPort === bindPort &&
-      known.has(m.satelliteId),
-  );
-}
-
-/** 清掉所属信标已不存在的映射（老数据 / 解除绑定后残留），返回清理条数 */
-export function dropOrphanMappings(): number {
-  const dead = mappings.filter((m) => !known.has(m.satelliteId));
-  if (dead.length === 0) return 0;
-  for (const m of dead) {
-    stopMappingRuntime(m);
-    mappingStatus.delete(m.id);
-  }
-  mappings = mappings.filter((m) => known.has(m.satelliteId));
-  saveMappings();
-  return dead.length;
-}
-
 /** 某台信标（或离线记录）的在线更新状态 */
 function updateInfoFor(
   os: string,
@@ -842,7 +804,6 @@ function updateInfoFor(
 export function listSatellites(): SatelliteView[] {
   const out: SatelliteView[] = [];
   for (const conn of conns.values()) {
-    const count = mappings.filter((m) => m.satelliteId === conn.id && m.enabled).length;
     out.push({
       id: conn.id,
       name: conn.name,
@@ -854,7 +815,6 @@ export function listSatellites(): SatelliteView[] {
       connected: true,
       connected_at: iso(conn.connectedAt),
       last_seen_at: iso(conn.lastSeen),
-      mappings: count,
       shell: supportsShell(conn.version),
       update: updateInfoFor(conn.os, conn.arch, conn.version, conn.caps),
     });
@@ -862,7 +822,6 @@ export function listSatellites(): SatelliteView[] {
   // 已知但离线的也列出来（方便离线时配置映射）
   for (const s of known.values()) {
     if (conns.has(s.id)) continue;
-    const count = mappings.filter((m) => m.satelliteId === s.id && m.enabled).length;
     out.push({
       id: s.id,
       name: (s.displayName ?? '').trim() || s.name,
@@ -874,7 +833,6 @@ export function listSatellites(): SatelliteView[] {
       connected: false,
       connected_at: null,
       last_seen_at: iso(s.last_seen),
-      mappings: count,
       shell: supportsShell(s.version),
       update: updateInfoFor(s.os, s.arch, s.version, s.caps ?? []),
     });
@@ -925,241 +883,6 @@ export function reorderSatellites(ids: string[]): SatelliteView[] {
   return listSatellites();
 }
 
-export function listMappings(): MappingView[] {
-  return mappings.map(mappingView);
-}
-
-// ---------------------------------------------------------------------------
-// 端口映射：增删改
-// ---------------------------------------------------------------------------
-
-function newId(): string {
-  return crypto.randomBytes(6).toString('hex');
-}
-
-function validateMapping(body: Record<string, unknown>): string | null {
-  const port = (v: unknown): number | null => {
-    const n = Number(v);
-    return Number.isInteger(n) && n > 0 && n < 65536 ? n : null;
-  };
-  if (!port(body.bind_port)) return '监听端口无效（1–65535）';
-  if (!port(body.target_port)) return '目标端口无效（1–65535）';
-  const addr = String(body.bind_addr ?? '').trim() || '127.0.0.1';
-  if (!addr || addr.length > 255 || /[\s]/.test(addr)) return '监听地址无效';
-  const target = String(body.target_addr ?? '').trim() || '127.0.0.1';
-  if (!target || target.length > 255 || /[\s]/.test(target)) return '目标地址无效';
-  return null;
-}
-
-function normalizeMapping(body: Record<string, unknown>, satelliteId: string): MappingRecord {
-  return {
-    id: newId(),
-    satelliteId,
-    name: String(body.name ?? '').trim().slice(0, 64) || `映射 ${body.bind_port}`,
-    direction: body.direction === 'forward' ? 'forward' : 'reverse',
-    bindAddr: String(body.bind_addr ?? '').trim() || '127.0.0.1',
-    bindPort: Number(body.bind_port),
-    targetAddr: String(body.target_addr ?? '').trim() || '127.0.0.1',
-    targetPort: Number(body.target_port),
-    enabled: body.enabled !== false,
-  };
-}
-
-export function createMapping(body: Record<string, unknown>): { ok: boolean; error?: string; mapping?: MappingView } {
-  const err = validateMapping(body);
-  if (err) return { ok: false, error: err };
-  const satelliteId = String(body.satellite_id ?? '');
-  if (!satelliteId) return { ok: false, error: '缺少卫星 id' };
-  const m = normalizeMapping(body, satelliteId);
-  const conflict = findPortConflict(m.bindAddr, m.bindPort);
-  if (conflict) {
-    return {
-      ok: false,
-      error: `${m.bindAddr}:${m.bindPort} 已被映射「${conflict.name}」占用（信标「${
-        (known.get(conflict.satelliteId)?.displayName ?? '').trim() ||
-        known.get(conflict.satelliteId)?.name ||
-        conflict.satelliteId.slice(0, 8)
-      }」）`,
-    };
-  }
-  mappings.push(m);
-  saveMappings();
-  applyMapping(m);
-  broadcastSatellite();
-  return { ok: true, mapping: mappingView(m) };
-}
-
-export function updateMapping(
-  id: string,
-  body: Record<string, unknown>,
-): { ok: boolean; error?: string; mapping?: MappingView } {
-  const idx = mappings.findIndex((m) => m.id === id);
-  if (idx < 0) return { ok: false, error: '映射不存在' };
-  const err = validateMapping(body);
-  if (err) return { ok: false, error: err };
-  const old = mappings[idx];
-  const next: MappingRecord = {
-    ...old,
-    name: String(body.name ?? '').trim().slice(0, 64) || old.name,
-    direction: body.direction === 'forward' ? 'forward' : 'reverse',
-    bindAddr: String(body.bind_addr ?? '').trim() || '127.0.0.1',
-    bindPort: Number(body.bind_port),
-    targetAddr: String(body.target_addr ?? '').trim() || '127.0.0.1',
-    targetPort: Number(body.target_port),
-    enabled: body.enabled !== false,
-  };
-  const conflict = findPortConflict(next.bindAddr, next.bindPort, id);
-  if (conflict) {
-    return {
-      ok: false,
-      error: `${next.bindAddr}:${next.bindPort} 已被映射「${conflict.name}」占用`,
-    };
-  }
-  mappings[idx] = next;
-  saveMappings();
-  stopMappingRuntime(old);
-  applyMapping(next);
-  broadcastSatellite();
-  return { ok: true, mapping: mappingView(next) };
-}
-
-export function deleteMapping(id: string): boolean {
-  const idx = mappings.findIndex((m) => m.id === id);
-  if (idx < 0) return false;
-  const old = mappings[idx];
-  mappings.splice(idx, 1);
-  saveMappings();
-  stopMappingRuntime(old);
-  mappingStatus.delete(id);
-  broadcastSatellite();
-  return true;
-}
-
-export function toggleMapping(id: string, enabled: boolean): boolean {
-  const m = mappings.find((x) => x.id === id);
-  if (!m) return false;
-  m.enabled = enabled;
-  saveMappings();
-  if (enabled) applyMapping(m);
-  else stopMappingRuntime(m);
-  broadcastSatellite();
-  return true;
-}
-
-// ---------------------------------------------------------------------------
-// 监听 / 流：服务端侧
-// ---------------------------------------------------------------------------
-
-function setStatus(mappingId: string, status: MappingView['status'], error: string | null = null): void {
-  mappingStatus.set(mappingId, { status, error });
-}
-
-/** 反向映射：在服务端监听 bindAddr:bindPort，有连接就发给卫星去连 target */
-function startServerListener(m: MappingRecord): void {
-  const conn = conns.get(m.satelliteId);
-  if (!conn) {
-    setStatus(m.id, 'waiting', '卫星未连接，等它上线后自动监听');
-    return;
-  }
-  const server = net.createServer((socket) => {
-    if (!conns.has(m.satelliteId) || !m.enabled) {
-      socket.destroy();
-      return;
-    }
-    const stream = registerStream(conn, m, socket, m.id);
-    if (!stream) {
-      socket.destroy();
-      return;
-    }
-    sendOpen(conn, stream.id, m.targetAddr, m.targetPort);
-  });
-  server.on('error', (e) => {
-    const eaddrinuse = (e as NodeJS.ErrnoException).code === 'EADDRINUSE';
-    const attempts = listenRetries.get(m.id) ?? 0;
-    const cur = conns.get(m.satelliteId);
-    if (eaddrinuse && attempts < 3 && cur) {
-      listenRetries.set(m.id, attempts + 1);
-      setStatus(m.id, 'waiting', '端口暂时被占用，稍后自动重试');
-      broadcastSatellite();
-      setTimeout(() => {
-        const next = mappings.find((x) => x.id === m.id);
-        if (next?.enabled && conns.get(next.satelliteId) === cur) startServerListener(next);
-      }, 1000);
-      return;
-    }
-    setStatus(m.id, 'error', `监听 ${m.bindAddr}:${m.bindPort} 失败：${e.message}`);
-    broadcastSatellite();
-  });
-  server.listen(m.bindPort, m.bindAddr, () => {
-    setStatus(m.id, 'listening');
-    conn.listeners.set(m.id, server);
-    broadcastSatellite();
-  });
-}
-
-function stopServerListener(m: MappingRecord): void {
-  const conn = conns.get(m.satelliteId);
-  const server = conn?.listeners.get(m.id);
-  if (server) {
-    server.close();
-    conn?.listeners.delete(m.id);
-  }
-}
-
-function stopMappingRuntime(m: MappingRecord): void {
-  stopServerListener(m);
-  const conn = conns.get(m.satelliteId);
-  if (conn) sendJson(conn, { type: 'unlisten', id: m.id });
-  // 只关监听器是不够的：已经建立的连接（服务端 accept 到的 socket、信标 accept 到的
-  // 客户端 socket）会继续转发数据，表现为"映射停用了但老连接还能用"。这里把它们一起断掉。
-  closeMappingStreams(m);
-  setStatus(m.id, 'stopped');
-}
-
-/**
- * 断开某条映射上的所有活动连接（停用 / 删除 / 改目标时调用）。
- * sendClose=true 会通知信标一起关，避免只有半条连接被断。
- */
-function closeMappingStreams(m: MappingRecord): number {
-  const conn = conns.get(m.satelliteId);
-  if (!conn) return 0;
-  const ids: number[] = [];
-  for (const [id, stream] of conn.streams) {
-    if (stream.mappingId === m.id) ids.push(id);
-  }
-  for (const id of ids) closeStream(conn, id, true);
-  return ids.length;
-}
-
-/** 正向映射：让卫星监听，服务端这边什么也不做，只等卫星发 OPEN */
-function startSatelliteListener(m: MappingRecord): void {
-  const conn = conns.get(m.satelliteId);
-  if (!conn) {
-    setStatus(m.id, 'waiting', '卫星未连接，等它上线后自动监听');
-    return;
-  }
-  sendJson(conn, {
-    type: 'listen',
-    id: m.id,
-    addr: m.bindAddr,
-    port: m.bindPort,
-    target_addr: m.targetAddr,
-    target_port: m.targetPort,
-  });
-  setStatus(m.id, 'waiting');
-}
-
-export function applyMapping(m: MappingRecord): void {
-  listenRetries.delete(m.id);
-  mappingStatus.set(m.id, { status: m.enabled ? 'waiting' : 'stopped', error: null });
-  if (!m.enabled) {
-    stopMappingRuntime(m);
-    return;
-  }
-  if (m.direction === 'reverse') startServerListener(m);
-  else startSatelliteListener(m);
-}
-
 /** 分配通道号：奇数留给服务端发起（隧道流 / shell 流），偶数由信标发起 */
 function allocStreamId(conn: SatelliteConn): number {
   const id = conn.nextStreamId;
@@ -1168,48 +891,100 @@ function allocStreamId(conn: SatelliteConn): number {
   return id;
 }
 
-function registerStream(
-  conn: SatelliteConn,
-  m: MappingRecord | null,
-  socket: net.Socket,
-  mappingId: string | null,
-): Stream | null {
+function createTunnel(conn: SatelliteConn, id: number): BeaconTunnel {
+  const record: TunnelRecord = {
+    id,
+    satelliteId: conn.id,
+    dataCb: null,
+    closeCb: null,
+    closed: false,
+  };
+  conn.tunnels.set(id, record);
+  return {
+    id,
+    satelliteId: conn.id,
+    write(data: Buffer): boolean {
+      if (record.closed || conn.closed) return false;
+      return sendData(conn, id, data);
+    },
+    bufferedAmount(): number {
+      return conn.ws.bufferedAmount ?? 0;
+    },
+    close(): void {
+      closeTunnel(conn, id, true);
+    },
+    onData(cb: (chunk: Buffer) => void): void {
+      record.dataCb = cb;
+    },
+    onClose(cb: () => void): void {
+      record.closeCb = cb;
+      if (record.closed) queueMicrotask(cb);
+    },
+  };
+}
+
+/** 服务端 → 信标：建立一条数据通道（信标去连 addr:port）。
+ *  信标离线时返回 null。 */
+export function openBeaconTunnel(
+  satelliteId: string,
+  addr: string,
+  port: number,
+): BeaconTunnel | null {
+  const conn = conns.get(satelliteId);
+  if (!conn || conn.closed || conn.ws.readyState !== WebSocket.OPEN) return null;
   const id = allocStreamId(conn);
-  const stream: Stream = { id, satelliteId: conn.id, socket, mappingId, paused: false };
-  conn.streams.set(id, stream);
-  if (mappingId) {
-    mappingStreams.set(mappingId, (mappingStreams.get(mappingId) ?? 0) + 1);
-    broadcastSatellite();
-  }
-  socket.on('data', (chunk) => {
-    if (!sendData(conn, id, chunk)) socket.pause();
-    stream.paused = socket.isPaused();
-  });
-  socket.on('error', () => closeStream(conn, id, true));
-  socket.on('close', () => closeStream(conn, id, false));
-  return stream;
+  const tunnel = createTunnel(conn, id);
+  sendOpen(conn, id, addr, port);
+  return tunnel;
 }
 
-function unregisterStream(conn: SatelliteConn, id: number): void {
-  const stream = conn.streams.get(id);
-  if (!stream) return;
-  conn.streams.delete(id);
-  if (stream.mappingId) {
-    const left = Math.max(0, (mappingStreams.get(stream.mappingId) ?? 1) - 1);
-    mappingStreams.set(stream.mappingId, left);
-    broadcastSatellite();
+function closeTunnel(conn: SatelliteConn, id: number, sendClose: boolean): void {
+  const record = conn.tunnels.get(id);
+  if (!record || record.closed) return;
+  record.closed = true;
+  conn.tunnels.delete(id);
+  if (sendClose && conn.ws.readyState === WebSocket.OPEN) {
+    sendFrame(conn, 3, id, Buffer.alloc(0));
   }
-}
-
-function closeStream(conn: SatelliteConn, id: number, sendClose: boolean): void {
-  const stream = conn.streams.get(id);
-  if (!stream) return;
-  unregisterStream(conn, id);
-  if (sendClose) sendFrame(conn, 3, id, Buffer.alloc(0));
   try {
-    stream.socket.destroy();
+    record.closeCb?.();
   } catch {
     /* ignore */
+  }
+}
+
+type BeaconOpenHandler = (req: BeaconOpenRequest) => void;
+let beaconOpenHandler: BeaconOpenHandler | null = null;
+
+/** 端口映射层注册：信标主动 OPEN 时怎么路由到目标 */
+export function setBeaconOpenHandler(fn: BeaconOpenHandler | null): void {
+  beaconOpenHandler = fn;
+}
+
+/** 信标主动 OPEN：创建隧道后交给端口映射层路由 */
+function handleBeaconOpen(conn: SatelliteConn, streamId: number, payload: Buffer): void {
+  let target: { addr?: string; port?: number; mapping?: string } = {};
+  try {
+    target = JSON.parse(payload.toString('utf8')) as typeof target;
+  } catch {
+    /* ignore */
+  }
+  const mappingId = String(target.mapping ?? '').trim();
+  const addr = String(target.addr ?? '').trim();
+  const port = Number(target.port);
+  if (!mappingId || !addr || !Number.isInteger(port) || port <= 0 || port > 65535) {
+    sendFrame(conn, 3, streamId, Buffer.alloc(0));
+    return;
+  }
+  if (!beaconOpenHandler) {
+    sendFrame(conn, 3, streamId, Buffer.alloc(0));
+    return;
+  }
+  const tunnel = createTunnel(conn, streamId);
+  try {
+    beaconOpenHandler({ satelliteId: conn.id, mappingId, addr, port, tunnel });
+  } catch {
+    tunnel.close();
   }
 }
 
@@ -1679,55 +1454,6 @@ function sendJson(conn: SatelliteConn, payload: Record<string, unknown>): void {
 }
 
 /** 设备发来 OPEN：服务端去连目标，转发数据 */
-function handleOpen(conn: SatelliteConn, streamId: number, payload: Buffer): void {
-  let target: { addr?: string; port?: number; mapping?: string } = {};
-  try {
-    target = JSON.parse(payload.toString('utf8')) as {
-      addr?: string;
-      port?: number;
-      mapping?: string;
-    };
-  } catch {
-    /* ignore */
-  }
-  const addr = String(target.addr ?? '').trim();
-  const port = Number(target.port);
-  if (!addr || !Number.isInteger(port) || port <= 0 || port > 65535) {
-    sendFrame(conn, 3, streamId, Buffer.alloc(0));
-    return;
-  }
-  const socket = net.connect({ host: addr, port });
-  socket.setNoDelay(true);
-  // 信标在 OPEN 里带上映射 id（旧版信标没有），这样面板的「活动连接」才数得准
-  const mapping = target.mapping ? mappings.find((x) => x.id === target.mapping) : undefined;
-  const owning = mapping && mapping.satelliteId === conn.id ? mapping : null;
-  // 映射已停用 / 已删除 / 不属于这台信标：别再放行，否则刚停用的映射还能新建连接
-  if (target.mapping && (!owning || !owning.enabled)) {
-    sendFrame(conn, 3, streamId, Buffer.alloc(0));
-    return;
-  }
-  const stream: Stream = {
-    id: streamId,
-    satelliteId: conn.id,
-    socket,
-    mappingId: owning?.id ?? null,
-    paused: false,
-  };
-  conn.streams.set(streamId, stream);
-  if (owning) {
-    mappingStreams.set(owning.id, (mappingStreams.get(owning.id) ?? 0) + 1);
-    broadcastSatellite();
-  }
-  socket.on('connect', () => {
-    /* 等数据 */
-  });
-  socket.on('data', (chunk) => {
-    if (!sendData(conn, streamId, chunk)) socket.pause();
-  });
-  socket.on('error', () => closeStream(conn, streamId, true));
-  socket.on('close', () => closeStream(conn, streamId, false));
-}
-
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // 解除绑定
@@ -1771,15 +1497,12 @@ export function unbindSatellite(id: string): boolean {
     found = true;
     saveKnown();
   }
-  // 解除绑定后这些映射再也连不上了：直接删掉，别让它们继续占着端口号
-  const dead = mappings.filter((m) => m.satelliteId === id);
-  for (const m of dead) {
-    stopMappingRuntime(m);
-    mappingStatus.delete(m.id);
-  }
-  if (dead.length > 0) {
-    mappings = mappings.filter((m) => m.satelliteId !== id);
-    saveMappings();
+  // 端口映射由 port-mappings.ts 管理：这里只通知它，信标解绑后相关映射保留为
+  // 「设备已删除」，由用户手动清理，不再静默删除。
+  try {
+    lifecycleHooks.removed?.(id);
+  } catch {
+    /* ignore */
   }
   broadcastSatellite();
   return found;
@@ -1902,12 +1625,11 @@ satelliteWss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
         ws,
         connectedAt: Date.now(),
         lastSeen: Date.now(),
-        streams: new Map(),
+        tunnels: new Map(),
         shells: new Map(),
         files: new Map(),
         updates: new Map(),
         caps: parseCaps(msg.caps),
-        listeners: new Map(),
         nextStreamId: 1,
         pingTimer: null,
         latencyWait: null,
@@ -1916,16 +1638,6 @@ satelliteWss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
       // 同一 id 再连（比如更新重启、换目录又跑了一个副本）：关掉旧连接，避免列表里出现重复
       const prev = conns.get(id);
       if (prev && prev.ws !== ws) {
-        // 旧连接的监听要同步关掉：close 事件是异步的，不等它的话新连接重绑端口会撞
-        // EADDRINUSE，映射就一直卡在异常/等待中
-        for (const [, server] of prev.listeners) {
-          try {
-            server.close();
-          } catch {
-            /* ignore */
-          }
-        }
-        prev.listeners.clear();
         try {
           prev.ws.close(4004, '重复连接');
         } catch {
@@ -1955,12 +1667,11 @@ satelliteWss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
         console.log(`[satellite] 邀请码 ${invited.code} 已被使用，绑定为信标「${invitedName}」（id ${id}）`);
       }
       ws.send(JSON.stringify({ type: 'hello_ok', server: 'browser-terminal', id, token: finalToken }));
-      // 给新连上的卫星下发所有启用的映射
-      for (const m of mappings) {
-        if (m.satelliteId !== id || !m.enabled) continue;
-        mappingStatus.set(m.id, { status: 'waiting', error: null });
-        if (m.direction === 'reverse') startServerListener(m);
-        else startSatelliteListener(m);
+      // 通知端口映射层：这台信标上线了（源端映射需要重发 listen）
+      try {
+        lifecycleHooks.online?.(id);
+      } catch {
+        /* ignore */
       }
       conn.pingTimer = setInterval(() => {
         if (!conn) return;
@@ -2106,29 +1817,18 @@ satelliteWss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
         return;
       }
       if (msg.type === 'listen_ack') {
-        const id = String(msg.id ?? '');
-        const m = mappings.find((x) => x.id === id);
-        if (!m) return;
-        if (msg.ok) {
-          listenRetries.delete(id);
-          setStatus(m.id, 'listening');
-          broadcastSatellite();
-          return;
+        const mappingId = String(msg.id ?? '');
+        if (!mappingId) return;
+        try {
+          listenAckHandler?.({
+            satelliteId: conn.id,
+            mappingId,
+            ok: msg.ok === true,
+            error: msg.ok === true ? null : String(msg.error ?? '信标监听失败'),
+          });
+        } catch {
+          /* ignore */
         }
-        // 信标刚重启时，新进程可能撞上还没退出的旧进程占的端口：稍后重发 listen
-        const attempts = listenRetries.get(id) ?? 0;
-        if (m.enabled && attempts < 3 && conns.get(m.satelliteId) === conn) {
-          listenRetries.set(id, attempts + 1);
-          setStatus(m.id, 'waiting', '信标正在重启，稍后自动重试');
-          broadcastSatellite();
-          setTimeout(() => {
-            const next = mappings.find((x) => x.id === m.id);
-            if (next?.enabled && conns.get(next.satelliteId) === conn) startSatelliteListener(next);
-          }, 1000);
-          return;
-        }
-        setStatus(m.id, 'error', String(msg.error ?? '卫星监听失败'));
-        broadcastSatellite();
         return;
       }
       return;
@@ -2151,10 +1851,10 @@ satelliteWss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
       return;
     }
     if (type === 1) {
-      handleOpen(conn, streamId, payload);
+      handleBeaconOpen(conn, streamId, payload);
       return;
     }
-    // 信标命令行标签的 shell 流：和端口映射流共用帧格式，但不在 conn.streams 里
+    // 信标命令行标签的 shell 流：和端口映射流共用帧格式，但不在 conn.tunnels 里
     const shell = conn.shells.get(streamId);
     if (shell) {
       if (type === 2) deliverShellData(shell, payload);
@@ -2172,14 +1872,17 @@ satelliteWss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
       else if (type === 3 && file.mode !== 'write') finishFile(file);
       return;
     }
-    const stream = conn.streams.get(streamId);
-    if (!stream) return;
+    const tunnel = conn.tunnels.get(streamId);
+    if (!tunnel) return;
     if (type === 2) {
-      const ok = stream.socket.write(payload);
-      if (!ok) stream.socket.once('drain', () => {});
+      try {
+        tunnel.dataCb?.(payload);
+      } catch {
+        /* ignore */
+      }
       return;
     }
-    if (type === 3) closeStream(conn, streamId, false);
+    if (type === 3) closeTunnel(conn, streamId, false);
   });
 
   ws.on('close', () => {
@@ -2188,15 +1891,15 @@ satelliteWss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
     if (speedTest && speedTest.satelliteId === conn.id) stopSpeedTest();
     if (conn.pingTimer) clearInterval(conn.pingTimer);
     if (conns.get(conn.id) === conn) conns.delete(conn.id);
-    for (const [id] of conn.streams) {
-      const s = conn.streams.get(id);
+    for (const record of conn.tunnels.values()) {
+      record.closed = true;
       try {
-        s?.socket.destroy();
+        record.closeCb?.();
       } catch {
         /* ignore */
       }
-      conn.streams.delete(id);
     }
+    conn.tunnels.clear();
     for (const shell of conn.shells.values()) finishShell(shell);
     conn.shells.clear();
     for (const file of conn.files.values()) { settleFile(file); file.errorCb?.('信标连接已断开'); }
@@ -2205,14 +1908,14 @@ satelliteWss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
       settleUpdate(update, { ok: false, error: '信标在更新过程中断开（可能正在重启）' });
     }
     conn.updates.clear();
-    for (const [, server] of conn.listeners) server.close();
-    conn.listeners.clear();
-    // 旧连接晚到的 close（更新重启时新旧连接会交替）不能把新连接刚恢复好的映射状态
-    // 改回「等待中」——那时没有重发监听的流程，映射会永远卡在等待中
+    // 旧连接晚到的 close（更新重启时新旧连接会交替）不能再通知端口映射层「离线」，
+    // 否则新连接刚恢复的源端监听会被误判成等待中。
     const stillActive = conns.get(conn.id) === conn;
     if (stillActive) {
-      for (const m of mappings) {
-        if (m.satelliteId === conn.id) setStatus(m.id, 'waiting', '卫星离线，等它上线');
+      try {
+        lifecycleHooks.offline?.(conn.id);
+      } catch {
+        /* ignore */
       }
     }
     known.get(conn.id) && (known.get(conn.id)!.last_seen = Date.now());
@@ -2275,21 +1978,4 @@ export function listBuildTargets(): BuildTarget[] {
   list.sort((a, b) => order.indexOf(a.target) - order.indexOf(b.target));
   cachedTargets = { at: Date.now(), list };
   return list;
-}
-
-/** 卫星上线后自动恢复映射（进程重启时也调用） */
-export function restoreMappings(): void {
-  for (const m of mappings) applyMapping(m);
-}
-
-/**
- * 启动时清理"所属信标已不存在"的失效映射（信标重装会换 id，旧映射会永远挂着）。
- * 要放在模块全部初始化之后调用（比如 index.ts 里 restoreMappings 之前），
- * 因为清空映射时会顺带停掉它残留的监听器。
- */
-export function cleanupOrphanMappings(): void {
-  const dropped = dropOrphanMappings();
-  if (dropped > 0) {
-    console.log(`[satellite] 已清理 ${dropped} 条所属信标不存在的失效端口映射`);
-  }
 }

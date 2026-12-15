@@ -6,7 +6,6 @@ import {
   type BuildTarget,
   type SatelliteInfo,
   type SatelliteLatency,
-  type SatelliteMapping,
   type SatelliteInvite,
   type SatelliteSpeed,
   type SatelliteState,
@@ -55,33 +54,16 @@ function archLabel(arch: string): string {
   return arch === 'amd64' ? 'x86_64' : arch === 'arm64' ? 'ARM64' : arch === 'armv7' ? 'ARMv7' : arch;
 }
 
-const DIRECTION_LABELS: Record<SatelliteMapping['direction'], string> = {
-  reverse: '访问 → 服务端端口 → 信标端口',
-  forward: '访问 → 信标端口 → 服务端端口',
-};
-
-function statusChip(m: SatelliteMapping): string {
-  if (!m.enabled) return `<span class="sat-chip sat-chip-stop">已停用</span>`;
-  if (m.status === 'listening')
-    return `<span class="sat-chip sat-chip-ok">运行中${m.active_streams ? ` · ${m.active_streams} 流` : ''}</span>`;
-  if (m.status === 'error')
-    return `<span class="sat-chip sat-chip-err" title="${escapeHtml(m.error ?? '')}">异常</span>`;
-  return `<span class="sat-chip sat-chip-wait">等待中</span>`;
-}
-
 export class SatelliteUi {
   private overlay: HTMLElement;
   private detailOverlay: HTMLElement;
   private listEl: HTMLElement;
-  private orphanBlockEl: HTMLElement;
-  private orphanListEl: HTMLElement;
   private inviteOverlay: HTMLElement;
   private inviteListEl: HTMLElement;
   private inviteNameEl: HTMLInputElement;
   private inviteHoursEl: HTMLInputElement;
   private invites: SatelliteInvite[] = [];
   private inviteCreatedFor = '';
-  private mapListEl: HTMLElement;
   private osSelect: HTMLSelectElement;
   private archSelect: HTMLSelectElement;
   private copyUrlBtn: HTMLButtonElement;
@@ -90,8 +72,6 @@ export class SatelliteUi {
   private detailMetaEl: HTMLElement;
   private updateNoteEl: HTMLElement;
   private updateDetailBtn: HTMLButtonElement;
-  private mapsSectionEl: HTMLElement;
-  private mapOverlay: HTMLElement;
   private speedDownBtn: HTMLButtonElement;
   private speedUpBtn: HTMLButtonElement;
   private speedStopBtn: HTMLButtonElement;
@@ -99,7 +79,6 @@ export class SatelliteUi {
 
   private state: SatelliteState | null = null;
   private current: SatelliteInfo | null = null;
-  private editId: string | null = null;
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
   private speedPollTimer: ReturnType<typeof setInterval> | null = null;
   private speed: SatelliteSpeed | null = null;
@@ -143,11 +122,6 @@ export class SatelliteUi {
             <section class="sat-block">
               <h3>2 · 已接入的信标</h3>
               <div class="sat-list"></div>
-            </section>
-            <section class="sat-block sat-orphan-block" hidden>
-              <h3>已失效的映射</h3>
-              <p class="sat-orphan-hint">这些映射所属的信标已经不在列表里（信标重装后 id 会变），永远不会生效，也不会占用端口号；可以直接删掉后重新添加。</p>
-              <div class="sat-orphan-list"></div>
             </section>
           </div>
         </div>
@@ -202,13 +176,6 @@ export class SatelliteUi {
             </div>
           </header>
           <div class="modal-body satellite-body">
-            <section class="sat-block sat-maps-section">
-              <div class="sat-maps-head">
-                <h3>端口映射</h3>
-                <button type="button" class="btn-secondary sat-add-map">+ 添加端口映射</button>
-              </div>
-              <div class="sat-map-list"></div>
-            </section>
             <section class="sat-block sat-speed-block">
               <h3>测速</h3>
               <div class="sat-speed-row">
@@ -223,58 +190,6 @@ export class SatelliteUi {
           </div>
         </div>
       </div>
-      <!-- 端口映射配置弹层（新增 / 编辑都走这里，风格与定时任务等编辑框一致） -->
-      <div class="satellite-map-overlay modal-overlay" hidden>
-        <div class="modal sat-map-dialog" role="dialog" aria-labelledby="sat-map-title">
-          <header class="modal-header">
-            <div class="modal-header-text">
-              <h2 id="sat-map-title" class="sat-map-title">端口映射</h2>
-            </div>
-            <button type="button" class="modal-close sat-map-close" aria-label="关闭">${ICONS.close}</button>
-          </header>
-          <form class="sat-map-form modal-body">
-            <label class="settings-field">
-              <span>名称</span>
-              <input class="sat-f-name" placeholder="如：家庭 NAS 面板" maxlength="64" />
-            </label>
-            <label class="settings-field">
-              <span>访问方向</span>
-              <select class="sat-f-direction">
-                <option value="reverse">访问 → 服务端端口 → 信标端口</option>
-                <option value="forward">访问 → 信标端口 → 服务端端口</option>
-              </select>
-            </label>
-            <div class="settings-row">
-              <label class="settings-field settings-field-grow">
-                <span class="sat-bind-label">服务端地址</span>
-                <input class="sat-f-bind" value="127.0.0.1" placeholder="127.0.0.1 或 0.0.0.0" />
-              </label>
-              <label class="settings-field settings-field-port">
-                <span>监听端口</span>
-                <input class="sat-f-bindport" type="number" min="1" max="65535" placeholder="8080" />
-              </label>
-            </div>
-            <div class="settings-row">
-              <label class="settings-field settings-field-grow">
-                <span class="sat-target-label">信标地址</span>
-                <input class="sat-f-target" value="127.0.0.1" placeholder="127.0.0.1" />
-              </label>
-              <label class="settings-field settings-field-port">
-                <span>目标端口</span>
-                <input class="sat-f-targetport" type="number" min="1" max="65535" placeholder="80" />
-              </label>
-            </div>
-            <label class="settings-field sm-check">
-              <input type="checkbox" class="sat-f-enabled" checked />
-              启用
-            </label>
-            <div class="modal-footer">
-              <button type="button" class="btn-secondary sat-form-cancel">取消</button>
-              <button type="submit" class="btn-primary sat-form-submit">添加端口映射</button>
-            </div>
-          </form>
-        </div>
-      </div>
       <div class="sm-toast sat-toast" hidden></div>
     `,
     );
@@ -282,15 +197,10 @@ export class SatelliteUi {
     this.overlay = root.querySelector('.satellite-overlay')!;
     this.detailOverlay = root.querySelector('.satellite-detail-overlay')!;
     this.listEl = root.querySelector('.sat-list')!;
-    this.orphanBlockEl = root.querySelector('.sat-orphan-block')!;
-    this.orphanListEl = root.querySelector('.sat-orphan-list')!;
     this.inviteOverlay = root.querySelector('.satellite-invite-overlay')!;
     this.inviteListEl = root.querySelector('.sat-invite-list')!;
     this.inviteNameEl = root.querySelector('.sat-invite-name')!;
     this.inviteHoursEl = root.querySelector('.sat-invite-hours')!;
-    this.mapListEl = root.querySelector('.sat-map-list')!;
-    this.mapsSectionEl = root.querySelector('.sat-maps-section')!;
-    this.mapOverlay = root.querySelector('.satellite-map-overlay')!;
     this.osSelect = root.querySelector('.sat-os')!;
     this.archSelect = root.querySelector('.sat-arch')!;
     this.copyUrlBtn = root.querySelector('.sat-copy-url')!;
@@ -333,23 +243,12 @@ export class SatelliteUi {
     this.archSelect.addEventListener('change', () => {})
     root.querySelector('.sat-download')?.addEventListener('click', () => this.download());
     this.copyUrlBtn.addEventListener('click', () => this.copyDownloadUrl());
-    root.querySelector('.sat-add-map')?.addEventListener('click', () => this.openMapForm());
-    root.querySelector('.sat-map-close')?.addEventListener('click', () => this.closeMapForm());
-    root.querySelector('.sat-form-cancel')?.addEventListener('click', () => this.closeMapForm());
-    root.querySelector('.sat-map-form')?.addEventListener('submit', (ev) => {
-      ev.preventDefault();
-      void this.submitMapping();
-    });
-    bindBackdropDismiss(this.mapOverlay, () => this.closeMapForm());
 
     this.speedDownBtn.addEventListener('click', () => void this.startSpeed('down'));
     this.speedUpBtn.addEventListener('click', () => void this.startSpeed('up'));
     this.speedStopBtn.addEventListener('click', () => void this.stopSpeed());
     this.latencyBtn.addEventListener('click', () => void this.measureLatency());
 
-    // 访问方向决定哪一侧在监听：地址标签随之切换
-    this.mapOverlay.querySelector<HTMLSelectElement>('.sat-f-direction')?.addEventListener('change', () => this.syncDirectionLabels());
-    this.syncDirectionLabels();
   }
 
   open(): void {
@@ -362,23 +261,19 @@ export class SatelliteUi {
 
   /** 详情弹层返回列表（不关闭整个信标面板）；关闭按钮就是这个功能 */
   private backToList(): void {
-    this.mapOverlay.hidden = true;
     this.detailOverlay.hidden = true;
     this.current = null;
     if (this.speedPollTimer) {
       clearInterval(this.speedPollTimer);
       this.speedPollTimer = null;
     }
-    this.resetForm();
     void this.refresh();
   }
 
   close(): void {
     this.overlay.hidden = true;
-    this.mapOverlay.hidden = true;
     this.detailOverlay.hidden = true;
     this.current = null;
-    this.resetForm();
     if (this.refreshTimer) clearInterval(this.refreshTimer);
     this.refreshTimer = null;
     if (this.speedPollTimer) clearInterval(this.speedPollTimer);
@@ -400,7 +295,7 @@ export class SatelliteUi {
     try {
       const state = await satelliteApi.state();
       this.state = state;
-      const fp = JSON.stringify([state.satellites, state.mappings, state.invites]);
+      const fp = JSON.stringify([state.satellites, state.invites]);
       if (!force && fp === this.lastFp) return;
       this.lastFp = fp;
       const targetsFp = JSON.stringify(state.targets);
@@ -409,7 +304,6 @@ export class SatelliteUi {
         this.renderTargets(state.targets);
       }
       this.renderList(state.satellites);
-      this.renderOrphanMappings(state.mappings);
       this.invites = state.invites ?? [];
       this.renderInvites();
       if (this.current) {
@@ -530,13 +424,12 @@ export class SatelliteUi {
           ipText,
         )} · 上次在线 ${formatTime(s.last_seen_at)}`;
         return `<div class="sat-item" data-id="${escapeHtml(s.id)}" role="button" tabindex="0"
-                title="点击查看端口映射">
+                title="点击查看详情">
           <button type="button" class="sat-drag sm-drag-handle" draggable="true"
                   title="拖动排序" aria-label="拖动排序">${ICONS.grip}</button>
           <span class="sat-item-main">
             <span class="sat-item-head">
               <span class="sat-item-name">${badge} ${escapeHtml(s.name || s.id.slice(0, 8))}</span>
-              <span class="sat-item-count">映射 ${s.mappings} 条</span>
               ${
                 needUpdate
                   ? `<span class="sat-chip sat-chip-update" title="可更新到 ${escapeHtml(s.update.server_version)}">可更新</span>`
@@ -553,8 +446,7 @@ export class SatelliteUi {
         const sat = satellites.find((s) => s.id === btn.dataset.id);
         if (!sat) return;
         this.current = sat;
-        this.resetForm();
-        this.renderDetail(this.state!);
+            this.renderDetail(this.state!);
         this.detailOverlay.hidden = false;
         // 进来时拉一次测速状态：如果这台正在测（或别的信标在测），界面要立刻反映
         void this.refreshSpeed();
@@ -643,7 +535,7 @@ export class SatelliteUi {
       const res = await satelliteApi.reorder(order);
       if (this.state) {
         this.state.satellites = res.satellites;
-        this.lastFp = JSON.stringify([res.satellites, this.state.mappings]);
+        this.lastFp = JSON.stringify([res.satellites, this.state.invites]);
       }
       this.renderList(res.satellites);
     } catch (e) {
@@ -764,54 +656,6 @@ export class SatelliteUi {
           this.renderInvites();
           this.showToast('已删除');
           void this.refresh();
-        } catch (e) {
-          this.showToast(e instanceof Error ? e.message : '删除失败', true);
-        }
-      });
-    });
-  }
-
-  /** 所属信标已不存在的映射：列在面板底部，方便一眼看到并清理 */
-  private renderOrphanMappings(mappings: SatelliteMapping[]): void {
-    const orphans = mappings.filter((m) => m.orphan);
-    this.orphanBlockEl.hidden = orphans.length === 0;
-    if (orphans.length === 0) {
-      this.orphanListEl.innerHTML = '';
-      return;
-    }
-    this.orphanListEl.innerHTML = orphans
-      .map(
-        (m) => `<div class="sat-map-row sat-map-row-orphan" data-id="${escapeHtml(m.id)}">
-          <div class="sat-map-main">
-            <span class="sat-map-name">${escapeHtml(m.name)}</span>
-            <span class="sat-map-dir">${DIRECTION_LABELS[m.direction]}</span>
-          </div>
-          <code class="sat-map-target">${escapeHtml(m.bind_addr)}:${m.bind_port} → ${escapeHtml(
-            m.target_addr,
-          )}:${m.target_port}</code>
-          <span class="sat-chip sat-chip-stop">信标已不存在</span>
-          <div class="sat-map-btns">
-            <button type="button" class="btn-secondary sm-btn sm-btn-danger sat-orphan-del" title="删除">${ICONS.trash}</button>
-          </div>
-        </div>`,
-      )
-      .join('');
-    this.orphanListEl.querySelectorAll<HTMLButtonElement>('.sat-orphan-del').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const id = btn.closest('.sat-map-row')?.getAttribute('data-id');
-        const m = orphans.find((x) => x.id === id);
-        if (!m) return;
-        const ok = await confirmAction({
-          title: '删除失效映射',
-          message: `确定删除失效映射「${m.name}」？它的信标已经不存在，删掉不影响任何设备。`,
-          confirmText: '删除',
-          danger: true,
-        });
-        if (!ok) return;
-        try {
-          await satelliteApi.deleteMapping(m.id);
-          this.showToast('已删除');
-          await this.refresh();
         } catch (e) {
           this.showToast(e instanceof Error ? e.message : '删除失败', true);
         }
@@ -1075,170 +919,7 @@ export class SatelliteUi {
     const note = upd?.reason ?? '';
     this.updateNoteEl.hidden = !note;
     this.updateNoteEl.textContent = note;
-    const maps = state.mappings.filter((m) => m.satellite_id === sat.id);
     this.renderSpeed();
-    this.mapsSectionEl.hidden = false;
-    this.mapListEl.innerHTML = maps
-      .map((m) => {
-        const dir = DIRECTION_LABELS[m.direction];
-        const target = `${escapeHtml(m.bind_addr)}:${m.bind_port} → ${escapeHtml(m.target_addr)}:${m.target_port}`;
-        return `<div class="sat-map-row" data-id="${escapeHtml(m.id)}">
-          <div class="sat-map-main">
-            <span class="sat-map-name">${escapeHtml(m.name)}</span>
-            <span class="sat-map-dir">${dir}</span>
-          </div>
-          <code class="sat-map-target">${target}</code>
-          ${statusChip(m)}
-          ${sat.connected ? '' : `<span class="sat-chip sat-chip-wait">信标离线，重连后自动恢复</span>`}
-          <div class="sat-map-btns">
-            <button type="button" class="btn-secondary sm-btn sat-toggle" title="${m.enabled ? '停用' : '启用'}">${m.enabled ? ICONS.stop : ICONS.play}</button>
-            <button type="button" class="btn-secondary sm-btn sat-edit" title="编辑">${ICONS.edit}</button>
-            <button type="button" class="btn-secondary sm-btn sm-btn-danger sat-del" title="删除">${ICONS.trash}</button>
-          </div>
-        </div>`;
-      })
-      .join('');
-
-    this.mapListEl.querySelectorAll<HTMLButtonElement>('.sat-toggle').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const m = maps.find((x) => x.id === btn.closest('.sat-map-row')?.getAttribute('data-id'));
-        if (!m) return;
-        try {
-          await satelliteApi.toggleMapping(m.id, !m.enabled);
-          await this.refresh();
-        } catch (e) {
-          this.showToast(e instanceof Error ? e.message : '操作失败', true);
-        }
-      });
-    });
-    this.mapListEl.querySelectorAll<HTMLButtonElement>('.sat-del').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const m = maps.find((x) => x.id === btn.closest('.sat-map-row')?.getAttribute('data-id'));
-        if (!m) return;
-        const ok = await confirmAction({
-          title: '删除端口映射',
-          message: `确定删除映射「${m.name}」？`,
-          confirmText: '删除',
-          danger: true,
-        });
-        if (!ok) return;
-        try {
-          await satelliteApi.deleteMapping(m.id);
-          this.showToast('已删除');
-          await this.refresh();
-        } catch (e) {
-          this.showToast(e instanceof Error ? e.message : '删除失败', true);
-        }
-      });
-    });
-    this.mapListEl.querySelectorAll<HTMLButtonElement>('.sat-edit').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const m = maps.find((x) => x.id === btn.closest('.sat-map-row')?.getAttribute('data-id'));
-        if (m) {
-          // 编辑模式：填值后直接显示配置框（不能再走 openMapForm，否则会复位成新增模式）
-          this.fillForm(m);
-          this.mapOverlay.hidden = false;
-        }
-      });
-    });
   }
 
-  // ---------- 映射表单 ----------
-
-  /** 打开新增配置弹层（新增模式） */
-  private openMapForm(): void {
-    this.resetForm();
-    this.mapOverlay.hidden = false;
-  }
-
-  /** 关闭配置弹层并复位表单 */
-  private closeMapForm(): void {
-    this.mapOverlay.hidden = true;
-    this.resetForm();
-  }
-
-  /** 读地址：输入框里的地址 */
-  private addrValue(sel: '.sat-f-bind' | '.sat-f-target'): string {
-    return this.mapOverlay.querySelector<HTMLInputElement>(sel)!.value.trim();
-  }
-
-  /** 回填地址 */
-  private setAddrValue(sel: '.sat-f-bind' | '.sat-f-target', value: string): void {
-    this.mapOverlay.querySelector<HTMLInputElement>(sel)!.value = value;
-  }
-
-  /** 访问方向切换时更新两侧地址标签 */
-  private syncDirectionLabels(): void {
-    const dir = this.mapOverlay.querySelector<HTMLSelectElement>('.sat-f-direction')?.value;
-    const bindLabel = this.mapOverlay.querySelector('.sat-bind-label');
-    const targetLabel = this.mapOverlay.querySelector('.sat-target-label');
-    if (!bindLabel || !targetLabel) return;
-    const forward = dir === 'forward';
-    bindLabel.textContent = forward ? '信标地址' : '服务端地址';
-    targetLabel.textContent = forward ? '服务端地址' : '信标地址';
-  }
-
-  private fillForm(m: SatelliteMapping): void {
-    this.editId = m.id;
-    this.mapOverlay.querySelector<HTMLInputElement>('.sat-f-name')!.value = m.name;
-    this.mapOverlay.querySelector<HTMLSelectElement>('.sat-f-direction')!.value = m.direction;
-    this.setAddrValue('.sat-f-bind', m.bind_addr);
-    this.mapOverlay.querySelector<HTMLInputElement>('.sat-f-bindport')!.value = String(m.bind_port);
-    this.setAddrValue('.sat-f-target', m.target_addr);
-    this.mapOverlay.querySelector<HTMLInputElement>('.sat-f-targetport')!.value = String(m.target_port);
-    this.mapOverlay.querySelector<HTMLInputElement>('.sat-f-enabled')!.checked = m.enabled;
-    this.mapOverlay.querySelector('.sat-map-title')!.textContent = '编辑端口映射';
-    this.mapOverlay.querySelector<HTMLButtonElement>('.sat-form-submit')!.textContent = '保存修改';
-    this.syncDirectionLabels();
-  }
-
-  private resetForm(): void {
-    this.editId = null;
-    const q = this.mapOverlay.querySelector.bind(this.mapOverlay);
-    (q('.sat-f-name') as HTMLInputElement).value = '';
-    (q('.sat-f-direction') as HTMLSelectElement).value = 'reverse';
-    this.setAddrValue('.sat-f-bind', '127.0.0.1');
-    (q('.sat-f-bindport') as HTMLInputElement).value = '';
-    this.setAddrValue('.sat-f-target', '127.0.0.1');
-    (q('.sat-f-targetport') as HTMLInputElement).value = '';
-    (q('.sat-f-enabled') as HTMLInputElement).checked = true;
-    this.mapOverlay.querySelector('.sat-map-title')!.textContent = '端口映射';
-    this.mapOverlay.querySelector<HTMLButtonElement>('.sat-form-submit')!.textContent = '添加端口映射';
-    this.syncDirectionLabels();
-  }
-
-  private async submitMapping(): Promise<void> {
-    if (!this.current || this.busy) return;
-    const q = this.mapOverlay.querySelector.bind(this.mapOverlay);
-    const body = {
-      satellite_id: this.current.id,
-      name: (q('.sat-f-name') as HTMLInputElement).value,
-      direction: (q('.sat-f-direction') as HTMLSelectElement).value as SatelliteMapping['direction'],
-      bind_addr: this.addrValue('.sat-f-bind'),
-      bind_port: Number((q('.sat-f-bindport') as HTMLInputElement).value),
-      target_addr: this.addrValue('.sat-f-target'),
-      target_port: Number((q('.sat-f-targetport') as HTMLInputElement).value),
-      enabled: (q('.sat-f-enabled') as HTMLInputElement).checked,
-    };
-    if (!body.bind_addr || !body.target_addr) {
-      this.showToast('请填写监听地址和目标地址', true);
-      return;
-    }
-    if (!body.bind_port || !body.target_port) {
-      this.showToast('请填写监听端口和目标端口', true);
-      return;
-    }
-    this.busy = true;
-    try {
-      if (this.editId) await satelliteApi.updateMapping(this.editId, body);
-      else await satelliteApi.createMapping(body);
-      this.showToast(this.editId ? '映射已更新' : '映射已添加');
-      this.closeMapForm();
-      await this.refresh();
-    } catch (e) {
-      this.showToast(e instanceof Error ? e.message : '保存失败', true);
-    } finally {
-      this.busy = false;
-    }
-  }
 }

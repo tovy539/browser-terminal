@@ -44,6 +44,21 @@ export async function saveSshProfile(input: {
   return data.profile;
 }
 
+export async function reorderSshProfiles(order: string[]): Promise<SshProfilePublic[]> {
+  const res = await fetch('/api/ssh/profiles/reorder', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ order }),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error || '保存排序失败');
+  }
+  const data = (await res.json()) as { profiles?: SshProfilePublic[] };
+  return data.profiles ?? [];
+}
+
 export async function deleteSshProfile(id: string): Promise<void> {
   const res = await fetch(`/api/ssh/profiles/${encodeURIComponent(id)}`, {
     method: 'DELETE',

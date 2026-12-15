@@ -9,6 +9,19 @@ export type TabBarPosition = 'top' | 'bottom' | 'left' | 'right';
 
 export type VisualStyle = 'flat' | 'gradient';
 
+/** 右上角可拖动排序的功能图标（设置、退出不在其中） */
+export const TAB_ACTION_KEYS = [
+  'ft',
+  'browser',
+  'proxy',
+  'cron',
+  'services',
+  'process',
+  'port-map',
+  'satellite',
+] as const;
+export type TabActionKey = (typeof TAB_ACTION_KEYS)[number];
+
 export type LayoutNode =
   | { type: 'pane'; paneId: string }
   | {
@@ -39,6 +52,10 @@ export interface AppState {
   themeBackground?: string;
   themeUi?: string;
   themeText?: string;
+  /** 右上角功能图标顺序；老状态没有时补默认值 */
+  tabActionOrder?: TabActionKey[];
+  /** 在主界面隐藏的功能图标 */
+  hiddenTabActions?: TabActionKey[];
 }
 
 function randomId(): string {
@@ -101,6 +118,50 @@ function validateTab(v: unknown): TabState | null {
   return { id: o.id, title: o.title, layout: o.layout, activePaneId };
 }
 
+function normalizeHiddenTabActions(v: unknown): TabActionKey[] {
+  const out: TabActionKey[] = [];
+  if (Array.isArray(v)) {
+    for (const x of v) {
+      if (
+        typeof x === 'string' &&
+        (TAB_ACTION_KEYS as readonly string[]).includes(x) &&
+        !out.includes(x as TabActionKey)
+      ) {
+        out.push(x as TabActionKey);
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeTabActionOrder(v: unknown): TabActionKey[] {
+  const out: TabActionKey[] = [];
+  if (Array.isArray(v)) {
+    for (const x of v) {
+      if (
+        typeof x === 'string' &&
+        (TAB_ACTION_KEYS as readonly string[]).includes(x) &&
+        !out.includes(x as TabActionKey)
+      ) {
+        out.push(x as TabActionKey);
+      }
+    }
+  }
+  for (const key of TAB_ACTION_KEYS) {
+    if (out.includes(key)) continue;
+    const desired = TAB_ACTION_KEYS.indexOf(key);
+    let at = out.length;
+    for (let i = 0; i < out.length; i++) {
+      if (TAB_ACTION_KEYS.indexOf(out[i]) > desired) {
+        at = i;
+        break;
+      }
+    }
+    out.splice(at, 0, key);
+  }
+  return out;
+}
+
 export function validateAppState(v: unknown): AppState | null {
   if (!v || typeof v !== 'object') return null;
   const o = v as Record<string, unknown>;
@@ -136,6 +197,8 @@ export function validateAppState(v: unknown): AppState | null {
     themeBackground: parseHexColor(o.themeBackground, '#252526'),
     themeUi: parseHexColor(o.themeUi, '#2d2d2d'),
     themeText: parseHexColor(o.themeText, '#cccccc'),
+    tabActionOrder: normalizeTabActionOrder(o.tabActionOrder),
+    hiddenTabActions: normalizeHiddenTabActions(o.hiddenTabActions),
   };
 }
 
@@ -188,6 +251,8 @@ export function createDefaultAppState(): AppState {
     themeBackground: '#252526',
     themeUi: '#2d2d2d',
     themeText: '#cccccc',
+    tabActionOrder: [...TAB_ACTION_KEYS],
+    hiddenTabActions: [],
   };
 }
 

@@ -18,6 +18,9 @@ HTTPS="${HTTPS:-1}"
 TLS_KEY="${TLS_KEY:-${ROOT}/certs/server.key}"
 TLS_CERT="${TLS_CERT:-${ROOT}/certs/server.crt}"
 ACCESS_PASSWORD_FILE="${ACCESS_PASSWORD_FILE:-${ROOT}/.access_password}"
+# 默认开启 2FA；设置 DISABLE_2FA=1 后登录只校验密码
+DISABLE_2FA="${DISABLE_2FA:-0}"
+export DISABLE_2FA
 
 ensure_access_password() {
   if [[ -n "${ACCESS_PASSWORD:-}" ]]; then
@@ -559,6 +562,15 @@ cmd_status() {
   exit 1
 }
 
+cmd_qr() {
+  cd "${ROOT}"
+  if [[ ! -x "${ROOT}/node_modules/.bin/tsx" ]]; then
+    echo "Dependencies not installed; run: npm install" >&2
+    exit 1
+  fi
+  "${ROOT}/node_modules/.bin/tsx" "${ROOT}/scripts/2fa-qr.ts"
+}
+
 usage() {
   cat <<EOF
 Usage: $(basename "$0") <command> [options]
@@ -568,6 +580,7 @@ Commands:
   stop               Stop prod or dev service
   restart [prod|dev] Restart service
   status             Show running state and access URLs
+  qr, 2fa-qr         Print current 2FA otpauth URI and terminal QR code
 
 Environment:
   HOST        Bind address (default: 0.0.0.0)
@@ -576,6 +589,7 @@ Environment:
   HTTPS       1 = TLS (default), 0 = plain HTTP/WS
   TLS_KEY     Private key path (default: certs/server.key)
   TLS_CERT    Certificate path (default: certs/server.crt)
+  DISABLE_2FA 1 = disable 2FA, password-only login (default: 0)
 
 Examples:
   ./build.sh && ./run.sh start
@@ -583,6 +597,8 @@ Examples:
   HTTPS=0 ./run.sh start          # 不使用 HTTPS
   ./scripts/gen-cert.sh           # IP 变化后重新生成证书
   HOST=0.0.0.0 PORT=8080 ./run.sh restart
+  ./run.sh qr                    # 打印 2FA 二维码（用验证器扫码）
+  DISABLE_2FA=1 ./run.sh restart # 临时关闭 2FA，只校验密码
 EOF
 }
 
@@ -602,6 +618,9 @@ main() {
       ;;
     status)
       cmd_status
+      ;;
+    qr|2fa-qr)
+      cmd_qr
       ;;
     -h|--help|help|"")
       usage

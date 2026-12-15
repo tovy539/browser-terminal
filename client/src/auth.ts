@@ -1,7 +1,16 @@
-export async function fetchAuthConfig(): Promise<{ required: boolean }> {
+export interface AuthConfig {
+  required: boolean;
+  twofa: boolean;
+}
+
+export async function fetchAuthConfig(): Promise<AuthConfig> {
   const res = await fetch('/api/auth/config', { credentials: 'include' });
-  if (!res.ok) return { required: false };
-  return (await res.json()) as { required: boolean };
+  if (!res.ok) return { required: false, twofa: false };
+  const body = (await res.json().catch(() => ({}))) as {
+    required?: boolean;
+    twofa?: boolean;
+  };
+  return { required: Boolean(body.required), twofa: Boolean(body.twofa) };
 }
 
 /** 依赖 HttpOnly Cookie（登录后由服务端写入） */
@@ -10,16 +19,17 @@ export async function checkStoredAuth(): Promise<boolean> {
   return res.ok;
 }
 
-export async function loginWithPassword(password: string): Promise<void> {
+/** 密码 + 2FA 同时提交；服务端先校验 2FA，再校验密码 */
+export async function loginWithPassword(password: string, code: string): Promise<void> {
   const res = await fetch('/api/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     credentials: 'include',
-    body: JSON.stringify({ password }),
+    body: JSON.stringify({ password, code }),
   });
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(body.error || '密码错误');
+    throw new Error(body.error || '登录失败');
   }
 }
 

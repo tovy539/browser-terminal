@@ -3,9 +3,17 @@ import fs from 'fs';
 import {
   isAuthRequired,
   issueToken,
+  tokenExpiresAt,
   verifyPassword,
   verifyToken,
 } from './auth.js';
+import {
+  ensureTotpSecret,
+  isTwoFactorEnabled,
+  totpSecret,
+  verifyTotp,
+} from './auth-2fa.js';
+import { logLoginFailure } from './auth-log.js';
 import {
   authCookieHeader,
   clearAuthCookieHeader,
@@ -62,8 +70,10 @@ import { registerCronRoutes } from './cron-routes.js';
 import { registerProcessRoutes } from './process-routes.js';
 import { registerBrowserRoutes } from './browser-routes.js';
 import { registerSatelliteRoutes } from './satellite-routes.js';
+import { registerPortMappingRoutes } from './port-mapping-routes.js';
 import { handleAgentUpgrade, registerAgentRoutes } from './agent-routes.js';
-import { addViewer, cleanupOrphanMappings, handleSatelliteUpgrade, restoreMappings } from './satellite.js';
+import { addViewer, handleSatelliteUpgrade } from './satellite.js';
+import { initPortMappings } from './port-mappings.js';
 import { startCronScheduler } from './cron.js';
 import { configurePaneCli } from './pty-manager.js';
 
@@ -147,6 +157,45 @@ function broadcastState(): void {
 }
 
 const app = express();
+// 不让 Express 暴露技术栈
+app.disable('x-powered-by');
+// 确保 2FA 密钥存在；首次启动会生成 .run/totp-secret 并打印 otpauth 地址
+if (isTwoFactorEnabled()) {
+  ensureTotpSecret();
+} else {
+  console.log('[2FA] DISABLE_2FA 已设置，登录只校验密码');
+}
+
+// 安全响应头。CSP 对 /code/（code-server）和 /svc/（反代的服务）跳过：
+// 这两类页面由上游自己带脚本，强 CSP 会把它们的内联脚本打死。
+const SECURITY_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' blob: data:",
+  "font-src 'self' data:",
+  "connect-src 'self' ws: wss:",
+  "worker-src 'self' blob:",
+  "object-src 'none'",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+].join('; ');
+app.use((req, res, next) => {
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (httpsEnabled) {
+    // 一年；不写 includeSubDomains，避免影响同域下还没上 HTTPS 的其他子域
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+  }
+  const urlPath = req.path ?? '';
+  if (!urlPath.startsWith('/code/') && !urlPath.startsWith('/svc/')) {
+    res.setHeader('Content-Security-Policy', SECURITY_CSP);
+  }
+  next();
+});
+
 // 反代路径不能先做 body 解析：express.json 会把请求体读空，
 // 转给上游时就只剩 Content-Length 没有数据，上游一直等 body（表现为页面"加载中…"卡死）
 const jsonBody = express.json({ limit: '512kb' });
@@ -160,7 +209,10 @@ app.use((req, res, next) => {
 });
 
 app.get('/api/auth/config', (_req, res) => {
-  res.json({ required: isAuthRequired() });
+  res.json({
+    required: isAuthRequired(),
+    twofa: isTwoFactorEnabled() && Boolean(totpSecret()),
+  });
 });
 
 app.get('/api/auth/check', (req, res) => {
@@ -179,8 +231,22 @@ app.post('/api/login', (req, res) => {
     res.json({ ok: true });
     return;
   }
+  if (isTwoFactorEnabled()) {
+    if (!totpSecret()) {
+      res.status(500).json({ error: '2FA 未初始化，请检查服务端日志或 .run/totp-secret' });
+      return;
+    }
+    // 先校验 2FA：2FA 不对就不比对密码，也不做任何锁定
+    const code = String(req.body?.code ?? '').trim();
+    if (!verifyTotp(code)) {
+      logLoginFailure('2FA 验证码错误', req);
+      res.status(401).json({ error: '2FA 验证码错误' });
+      return;
+    }
+  }
   const password = String(req.body?.password ?? '');
   if (!verifyPassword(password)) {
+    logLoginFailure('密码错误', req);
     res.status(401).json({ error: '密码错误' });
     return;
   }
@@ -205,8 +271,8 @@ registerCronRoutes(app);
 registerProcessRoutes(app);
 registerBrowserRoutes(app);
 registerSatelliteRoutes(app);
-cleanupOrphanMappings();
-restoreMappings();
+registerPortMappingRoutes(app);
+initPortMappings();
 registerVideoRoutes(app);
 registerDownloadRoutes(app);
 registerUploadRoutes(app);
@@ -266,9 +332,41 @@ httpServer.on('upgrade', (req, socket, head) => {
 });
 
 wss.on('connection', (ws, req) => {
+  // 必须在认证之前就兜底：addViewer 里的 error 监听要等认证成功才挂上，
+  // 认证前收到坏帧同样会 emit('error')，没有监听器就会把整个进程带崩。
+  ws.on('error', () => {
+    try {
+      ws.terminate();
+    } catch {
+      /* ignore */
+    }
+  });
+
   const boundSessions = new Set<string>();
   const ownedBrowsers = new Set<string>();
   let authed = !isAuthRequired();
+  let authExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** 令牌到期时主动关闭已建立的 WebSocket，客户端会刷新回登录页 */
+  const scheduleAuthExpiry = (token: string | null): void => {
+    if (!token) return;
+    const exp = tokenExpiresAt(token);
+    if (!exp) return;
+    const check = (): void => {
+      const left = exp * 1000 - Date.now();
+      if (left <= 0) {
+        try {
+          ws.close(4001, '登录令牌已过期');
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+      authExpiryTimer = setTimeout(check, Math.min(left, 0x7fffffff));
+    };
+    if (authExpiryTimer) clearTimeout(authExpiryTimer);
+    check();
+  };
 
   const onAuthed = (): void => {
     syncClients.add(ws);
@@ -282,6 +380,15 @@ wss.on('connection', (ws, req) => {
       authed = true;
       ws.send(JSON.stringify({ type: 'auth_ok' }));
       onAuthed();
+      scheduleAuthExpiry(cookieToken);
+    } else if (cookieToken) {
+      // 带着过期/无效 Cookie 连进来：直接关闭，客户端会刷新回登录页
+      try {
+        ws.close(4001, '登录令牌无效或已过期');
+      } catch {
+        /* ignore */
+      }
+      return;
     }
   } else {
     onAuthed();
@@ -320,6 +427,7 @@ wss.on('connection', (ws, req) => {
         authed = true;
         ws.send(JSON.stringify({ type: 'auth_ok' }));
         onAuthed();
+        scheduleAuthExpiry(String(msg.token ?? ''));
         return;
       }
       ws.send(JSON.stringify({ type: 'auth_fail' }));
@@ -553,6 +661,10 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('close', () => {
+    if (authExpiryTimer) {
+      clearTimeout(authExpiryTimer);
+      authExpiryTimer = null;
+    }
     clearInterval(heartbeat);
     syncClients.delete(ws);
     for (const id of ownedBrowsers) detachBrowserClient(id);

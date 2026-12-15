@@ -166,6 +166,23 @@ export function upsertSshProfile(input: UpsertSshInput): SshProfilePublic {
   return withCredentialFlag(pubBase, secret);
 }
 
+/** 保存设置页拖动后的 SSH 连接顺序；未知 id 忽略，缺失的按原顺序补在末尾 */
+export function reorderSshProfiles(ids: string[]): SshProfilePublic[] {
+  const store = loadStore();
+  const byId = new Map(store.profiles.map((p) => [p.id, p]));
+  const next: StoredProfile[] = [];
+  for (const id of ids) {
+    const p = byId.get(id);
+    if (!p) continue;
+    next.push(p);
+    byId.delete(id);
+  }
+  for (const p of store.profiles) if (byId.has(p.id)) next.push(p);
+  store.profiles = next;
+  saveStore(store);
+  return listSshProfiles();
+}
+
 export function deleteSshProfile(id: string): boolean {
   const store = loadStore();
   const before = store.profiles.length;

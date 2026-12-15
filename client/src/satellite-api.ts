@@ -30,32 +30,10 @@ export interface SatelliteInfo {
   connected: boolean;
   connected_at: string | null;
   last_seen_at: string | null;
-  mappings: number;
   /** 信标程序是否支持命令行标签（1.1.0 起） */
   shell: boolean;
   /** 在线更新状态 */
   update: SatelliteUpdate;
-}
-
-export type MappingDirection = 'reverse' | 'forward';
-
-export interface SatelliteMapping {
-  id: string;
-  satellite_id: string;
-  name: string;
-  direction: MappingDirection;
-  bind_addr: string;
-  bind_port: number;
-  target_addr: string;
-  target_port: number;
-  enabled: boolean;
-  status: 'stopped' | 'listening' | 'waiting' | 'error';
-  error: string | null;
-  active_streams: number;
-  /** 所属信标的显示名（查不到时给占位文字） */
-  satellite_name: string;
-  /** 所属信标已经不存在——这条映射永远不会生效 */
-  orphan: boolean;
 }
 
 /** 未使用的邀请码：4 位数字，过期即从列表移除 */
@@ -90,20 +68,8 @@ export interface SatelliteState {
   token: string;
   targets: BuildTarget[];
   satellites: SatelliteInfo[];
-  mappings: SatelliteMapping[];
   invites: SatelliteInvite[];
 }
-
-export type SatelliteMappingInput = {
-  satellite_id: string;
-  name?: string;
-  direction: MappingDirection;
-  bind_addr?: string;
-  bind_port: number;
-  target_addr?: string;
-  target_port: number;
-  enabled?: boolean;
-};
 
 function parseDetail(body: unknown): string {
   if (body && typeof body === 'object' && 'error' in body) {
@@ -152,23 +118,6 @@ export const satelliteApi = {
       btoa(wsBase).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     return `/api/satellite/download/${wsB64}/beacon-${target}.${ext}`;
   },
-  createMapping: (body: SatelliteMappingInput) =>
-    request<{ mapping: SatelliteMapping }>('/api/satellite/mappings', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
-  updateMapping: (id: string, body: SatelliteMappingInput) =>
-    request<{ mapping: SatelliteMapping }>(`/api/satellite/mappings/${id}`, {
-      method: 'PUT',
-      body: JSON.stringify(body),
-    }),
-  deleteMapping: (id: string) =>
-    request<{ ok: boolean }>(`/api/satellite/mappings/${id}`, { method: 'DELETE' }),
-  toggleMapping: (id: string, enabled: boolean) =>
-    request<{ ok: boolean }>(`/api/satellite/mappings/${id}/toggle`, {
-      method: 'POST',
-      body: JSON.stringify({ enabled }),
-    }),
   /** 解除信标与它当前令牌的绑定：设备会断开并退出，原令牌不能再接入 */
   unbindSatellite: (id: string) =>
     request<{ ok: boolean }>(`/api/satellite/satellites/${id}/unbind`, { method: 'POST' }),

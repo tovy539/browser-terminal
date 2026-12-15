@@ -1,7 +1,9 @@
+import { AUTH_TOKEN_TTL_SEC } from './auth.js';
+
 export const AUTH_COOKIE = 'bt_auth';
 
-const MAX_AGE_SEC =
-  Number(process.env.AUTH_COOKIE_MAX_AGE_DAYS || 30) * 24 * 3600;
+/** Cookie 与登录令牌使用同一个有效期（默认 7 天） */
+const MAX_AGE_SEC = AUTH_TOKEN_TTL_SEC;
 
 export function readAuthCookie(cookieHeader: string | undefined): string | null {
   if (!cookieHeader) return null;
@@ -35,7 +37,7 @@ export function authCookieHeader(token: string, secure: boolean): string {
     `${AUTH_COOKIE}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    'SameSite=Strict',
     `Max-Age=${MAX_AGE_SEC}`,
   ];
   if (secure) parts.push('Secure');
@@ -47,7 +49,7 @@ export function clearAuthCookieHeader(secure: boolean): string {
     `${AUTH_COOKIE}=`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    'SameSite=Strict',
     'Max-Age=0',
   ];
   if (secure) parts.push('Secure');

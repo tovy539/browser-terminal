@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -40,6 +41,7 @@
 #include <signal.h>
 #include <sys/select.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 #endif
 
@@ -317,22 +319,82 @@ inline bool parse(const std::string& text, Value& out) {
   return p.parse(out);
 }
 
+/** 返回从 s[i] 开始的一个合法 UTF-8 字符占用的字节数；非法/不完整返回 0。
+ *  校验续字节、超长编码、代理区与越界码点，保证不把非法字节序列写进 JSON 文本帧。 */
+inline size_t utf8SeqLen(const std::string& s, size_t i) {
+  if (i >= s.size()) return 0;
+  const unsigned char c = static_cast<unsigned char>(s[i]);
+  if (c < 0x80) return 1;  // ASCII
+  size_t need = 0;
+  unsigned char lo = 0x80, hi = 0xBF;
+  if (c >= 0xC2 && c <= 0xDF) {
+    need = 2;
+  } else if (c == 0xE0) {
+    need = 3; lo = 0xA0;
+  } else if ((c >= 0xE1 && c <= 0xEC) || (c >= 0xEE && c <= 0xEF)) {
+    need = 3;
+  } else if (c == 0xED) {
+    need = 3; hi = 0x9F;  // 排除代理区 U+D800..U+DFFF
+  } else if (c == 0xF0) {
+    need = 4; lo = 0x90;
+  } else if (c >= 0xF1 && c <= 0xF3) {
+    need = 4;
+  } else if (c == 0xF4) {
+    need = 4; hi = 0x8F;  // 上限 U+10FFFF
+  } else {
+    return 0;  // 0x80-0xC1、0xF5-0xFF 等都非法
+  }
+  if (i + need > s.size()) return 0;
+  for (size_t k = 1; k < need; k++) {
+    const unsigned char cc = static_cast<unsigned char>(s[i + k]);
+    const unsigned char l = (k == 1) ? lo : 0x80;
+    const unsigned char h = (k == 1) ? hi : 0xBF;
+    if (cc < l || cc > h) return 0;
+  }
+  return need;
+}
+
+/** JSON 字符串转义：非法 UTF-8 字节替换成 U+FFFD，避免文本帧非法导致服务端崩溃 */
 inline void escape(std::string& out, const std::string& s) {
-  for (const char c : s) {
-    switch (c) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (static_cast<unsigned char>(c) < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-          out += buf;
-        } else {
-          out += c;
+  for (size_t i = 0; i < s.size();) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < 0x80) {
+      switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+          if (c < 0x20) {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+            out += buf;
+          } else {
+            out += static_cast<char>(c);
+          }
+      }
+      i++;
+      continue;
+    }
+    const size_t n = utf8SeqLen(s, i);
+    if (n == 0) {
+      // 非法/不完整序列：把这一整个“最大非法子序列”替换成一个 U+FFFD，
+      // 例如 3 字节中文只剩前 2 字节时只产生一个替换符，而不是两个。
+      const unsigned char c = static_cast<unsigned char>(s[i]);
+      size_t skip = 1;
+      if (c >= 0xC2 && c <= 0xF4) {
+        const size_t want = (c <= 0xDF) ? 2 : (c <= 0xEF ? 3 : 4);
+        while (skip < want && i + skip < s.size() &&
+               (static_cast<unsigned char>(s[i + skip]) & 0xC0) == 0x80) {
+          skip++;
         }
+      }
+      out += "\xEF\xBF\xBD";  // U+FFFD REPLACEMENT CHARACTER
+      i += skip;
+    } else {
+      out.append(s, i, n);
+      i += n;
     }
   }
 }
@@ -470,6 +532,240 @@ static std::string clip(const std::string& s, size_t maxLen) {
   }
   if (one.size() > maxLen) return one.substr(0, maxLen) + "…";
   return one;
+}
+
+// ---------------------------------------------------------------------------
+// 交互式输入：UTF-8 感知的行编辑
+// ---------------------------------------------------------------------------
+// 默认的终端规范模式（ICANON + ECHO）由内核按“字节”处理退格：
+// 中文一个字是 3 个字节，按一次退格只删掉最后一个字节，留下半个字（非法 UTF-8）。
+// 这里关掉规范模式和回显，自己按 UTF-8 码点维护缓冲区，退格时整字删除。
+
+static bool stdinIsTty() {
+#ifdef _WIN32
+  return _isatty(_fileno(stdin)) != 0;
+#else
+  return isatty(STDIN_FILENO) != 0;
+#endif
+}
+
+/** 终端原始模式守卫：只关闭行缓冲和回显，保留 Ctrl+C（ISIG / PROCESSED_INPUT）。 */
+struct TerminalRawMode {
+  bool active = false;
+#ifdef _WIN32
+  HANDLE in = INVALID_HANDLE_VALUE;
+  DWORD saved = 0;
+#else
+  struct termios saved;
+#endif
+
+  TerminalRawMode() { enable(); }
+  ~TerminalRawMode() { restore(); }
+  TerminalRawMode(const TerminalRawMode&) = delete;
+  TerminalRawMode& operator=(const TerminalRawMode&) = delete;
+
+  void enable() {
+#ifdef _WIN32
+    in = GetStdHandle(STD_INPUT_HANDLE);
+    if (in == INVALID_HANDLE_VALUE) return;
+    DWORD mode = 0;
+    if (!GetConsoleMode(in, &mode)) return;
+    saved = mode;
+    SetConsoleMode(in, mode & ~static_cast<DWORD>(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT));
+    active = true;
+#else
+    if (!isatty(STDIN_FILENO)) return;
+    struct termios tio;
+    if (tcgetattr(STDIN_FILENO, &tio) != 0) return;
+    saved = tio;
+    tio.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO);
+    tio.c_cc[VMIN] = 1;
+    tio.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &tio) != 0) return;
+    active = true;
+#endif
+  }
+
+  void restore() {
+    if (!active) return;
+    active = false;
+#ifdef _WIN32
+    SetConsoleMode(in, saved);
+#else
+    tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+#endif
+  }
+};
+
+/** 读一个字节；EOF / Ctrl+C 中断返回 false。 */
+static bool readInputByte(unsigned char& ch) {
+#ifdef _WIN32
+  HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+  DWORD n = 0;
+  if (!ReadFile(in, &ch, 1, &n, nullptr) || n != 1) return false;
+  return true;
+#else
+  for (;;) {
+    const ssize_t n = ::read(STDIN_FILENO, &ch, 1);
+    if (n == 1) return true;
+    if (n < 0 && errno == EINTR) {
+      if (g_interrupted.load()) return false;
+      continue;
+    }
+    return false;
+  }
+#endif
+}
+
+/** 等最多 ms 毫秒看是否还有输入（解析 ESC 序列时用，避免单独按 ESC 卡住） */
+static bool inputAvailable(int ms) {
+#ifdef _WIN32
+  HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+  return WaitForSingleObject(in, static_cast<DWORD>(ms < 0 ? 0 : ms)) == WAIT_OBJECT_0;
+#else
+  struct pollfd pfd;
+  pfd.fd = STDIN_FILENO;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  const int rc = ::poll(&pfd, 1, ms);
+  return rc > 0 && (pfd.revents & POLLIN);
+#endif
+}
+
+/** 一个码点在终端里占的列数（简化版 wcwidth：中文/全角/emoji 算 2 列） */
+static int codePointWidth(uint32_t cp) {
+  // 组合符号不占列
+  if ((cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+      (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x20D0 && cp <= 0x20FF) ||
+      (cp >= 0xFE20 && cp <= 0xFE2F)) {
+    return 0;
+  }
+  if (cp == 0x2329 || cp == 0x232A) return 2;
+  if ((cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF && cp != 0x303F) ||
+      (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+      (cp >= 0xFE10 && cp <= 0xFE19) || (cp >= 0xFE30 && cp <= 0xFE6F) ||
+      (cp >= 0xFF00 && cp <= 0xFF60) || (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+      (cp >= 0x1F000 && cp <= 0x1FAFF) || (cp >= 0x20000 && cp <= 0x3FFFD)) {
+    return 2;
+  }
+  return 1;
+}
+
+/** 找到缓冲区最后一个“字符”的起点/长度/码点；非法或不完整序列整段返回。 */
+static bool utf8LastChar(const std::string& s, size_t& start, size_t& len, uint32_t& cp) {
+  if (s.empty()) return false;
+  size_t i = s.size();
+  while (i > 0 && (static_cast<unsigned char>(s[i - 1]) & 0xC0) == 0x80) i--;
+  const size_t lead = i > 0 ? i - 1 : 0;
+  const size_t n = json::utf8SeqLen(s, lead);
+  if (n > 0 && lead + n == s.size()) {
+    start = lead;
+    len = n;
+    const unsigned char c = static_cast<unsigned char>(s[lead]);
+    if (n == 1) {
+      cp = c;
+    } else if (n == 2) {
+      cp = ((c & 0x1Fu) << 6) | (static_cast<unsigned char>(s[lead + 1]) & 0x3Fu);
+    } else if (n == 3) {
+      cp = ((c & 0x0Fu) << 12) | ((static_cast<unsigned char>(s[lead + 1]) & 0x3Fu) << 6) |
+           (static_cast<unsigned char>(s[lead + 2]) & 0x3Fu);
+    } else {
+      cp = ((c & 0x07u) << 18) | ((static_cast<unsigned char>(s[lead + 1]) & 0x3Fu) << 12) |
+           ((static_cast<unsigned char>(s[lead + 2]) & 0x3Fu) << 6) |
+           (static_cast<unsigned char>(s[lead + 3]) & 0x3Fu);
+    }
+    return true;
+  }
+  if (n > 0) {
+    // lead 本身是完整字符，但后面还挂着多余的续字节：只删多余的
+    start = lead + n;
+  } else {
+    // lead 是非法字节 / 不完整多字节序列：从 lead 起整段删
+    start = lead;
+  }
+  len = s.size() - start;
+  cp = 0xFFFD;
+  return true;
+}
+
+/** 删除已回显的 width 列 */
+static void eraseEchoed(int width) {
+  if (width <= 0) return;
+  std::string s;
+  s.reserve(static_cast<size_t>(width) * 3);
+  for (int i = 0; i < width; i++) s += '\b';
+  for (int i = 0; i < width; i++) s += ' ';
+  for (int i = 0; i < width; i++) s += '\b';
+  writeAll(s);
+}
+
+/**
+ * 读一行（UTF-8 感知）。返回 false 表示 EOF / Ctrl+C / 终端读失败。
+ * 非交互输入（管道、重定向）退回 std::getline，保证脚本用法不变。
+ */
+static bool readLineUtf8(const std::string& prompt, std::string& out) {
+  out.clear();
+  if (!prompt.empty()) writeAll(prompt);
+  if (!stdinIsTty()) return static_cast<bool>(std::getline(std::cin, out));
+
+  TerminalRawMode raw;
+  for (;;) {
+    if (g_interrupted.load()) {
+      writeAll("\n");
+      return false;
+    }
+    unsigned char ch = 0;
+    if (!readInputByte(ch)) {
+      writeAll("\n");
+      return false;
+    }
+    if (g_interrupted.load()) {
+      writeAll("\n");
+      return false;
+    }
+    if (ch == '\r' || ch == '\n') {
+      writeAll("\n");
+      return true;
+    }
+    if (ch == 0x7F || ch == 0x08) {  // 退格：整字删除
+      size_t start = 0, len = 0;
+      uint32_t cp = 0;
+      if (utf8LastChar(out, start, len, cp)) {
+        eraseEchoed(codePointWidth(cp));
+        out.erase(start, len);
+      }
+      continue;
+    }
+    if (ch == 0x03) {  // Ctrl+C（某些终端/Windows 管道下会是原始 0x03）
+      g_interrupted.store(true);
+      writeAll("\n");
+      return false;
+    }
+    if (ch == 0x04) {  // Ctrl+D：空行表示结束，否则忽略
+      if (out.empty()) {
+        writeAll("\n");
+        return false;
+      }
+      continue;
+    }
+    if (ch == 0x1B) {  // ESC：吞掉方向键等 CSI/SS3 序列，避免插进输入
+      if (inputAvailable(30)) {
+        unsigned char a = 0;
+        if (readInputByte(a) && (a == '[' || a == 'O')) {
+          for (int k = 0; k < 8; k++) {
+            if (!inputAvailable(30)) break;
+            unsigned char c2 = 0;
+            if (!readInputByte(c2)) break;
+            if ((c2 >= 'A' && c2 <= 'Z') || (c2 >= 'a' && c2 <= 'z') || c2 == '~') break;
+          }
+        }
+      }
+      continue;
+    }
+    if (ch < 0x20) continue;  // 其它控制字符忽略
+    out += static_cast<char>(ch);
+    writeAll(std::string(1, static_cast<char>(ch)));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -927,6 +1223,32 @@ static void buildSystemPrompt(std::string& out) {
       "4. 不要复述用户的问题，不要输出无关的大段内容。\n";
 }
 
+/** 读取 --sys 指定的文件，把它作为项目说明追加进系统提示词。
+ *  读不到 / 不是普通文件时返回 false，由调用方提示。 */
+static bool loadSystemPromptFile(const std::string& path, std::string& content,
+                                 bool& truncated) {
+  truncated = false;
+  std::error_code ec;
+  const std::filesystem::path p = std::filesystem::u8path(path);
+  if (!std::filesystem::is_regular_file(p, ec) || ec) return false;
+  std::ifstream in(p, std::ios::binary);
+  if (!in) return false;
+  content.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  // 去掉 UTF-8 BOM
+  if (content.size() >= 3 && static_cast<unsigned char>(content[0]) == 0xEF &&
+      static_cast<unsigned char>(content[1]) == 0xBB &&
+      static_cast<unsigned char>(content[2]) == 0xBF) {
+    content.erase(0, 3);
+  }
+  // 防止误传超大文件把模型上下文撑爆；超过上限就截断并提示
+  constexpr size_t kMaxSystemFileBytes = 256 * 1024;
+  if (content.size() > kMaxSystemFileBytes) {
+    content.resize(kMaxSystemFileBytes);
+    truncated = true;
+  }
+  return true;
+}
+
 /**
  * 发起一轮模型请求，处理流式增量与工具调用；返回是否正常结束。
  * textOut 收集本轮模型输出的正文——多轮对话要把它作为 assistant 消息回填到
@@ -1239,6 +1561,8 @@ static void printUsage(const json::Value& usage) {
 int runAgentTool(int argc, char** argv) {
   bool autoConfirm = false;
   std::string modelOverride;
+  /** --sys 指定的文件：读取后追加到系统提示词（不传则不读取任何文件） */
+  std::string systemFile;
   std::vector<std::string> promptParts;
   for (int i = 1; i < argc; i++) {
     const std::string a = argv[i];
@@ -1253,12 +1577,13 @@ int runAgentTool(int argc, char** argv) {
           "  Ctrl+C 或输入 exit 结束。\n"
           "\n"
           "  --model 模型  临时指定模型（默认使用设置里的模型）\n"
+          "  --sys <文件>  读取该文件内容并追加到系统提示词（如项目说明 / 约定）；不传则不读取\n"
           "  --yes         本次运行跳过确认（危险，请确认任务可信）\n"
           "  -h, --help    显示本帮助\n"
           "\n"
           "示例:\n"
           "  bt_agent 今天天气怎么样\n"
-          "  bt_agent 帮我实现一个俄罗斯方块\n");
+          "  bt_agent --sys AGENTS.md 帮我实现一个俄罗斯方块\n");
       return 0;
     }
     if (a == "--yes") {
@@ -1271,6 +1596,18 @@ int runAgentTool(int argc, char** argv) {
     }
     if (a.rfind("--model=", 0) == 0) {
       modelOverride = a.substr(8);
+      continue;
+    }
+    if (a == "--sys") {
+      if (i + 1 >= argc) {
+        writeErr("bt_agent: --sys 需要一个文件路径\n");
+        return 1;
+      }
+      systemFile = argv[++i];
+      continue;
+    }
+    if (a.rfind("--sys=", 0) == 0) {
+      systemFile = a.substr(6);
       continue;
     }
     promptParts.push_back(a);
@@ -1293,6 +1630,24 @@ int runAgentTool(int argc, char** argv) {
   for (size_t i = 0; i < promptParts.size(); i++) {
     if (i) prompt += ' ';
     prompt += promptParts[i];
+  }
+
+  // --sys：先把文件读进来再连服务端，文件有问题时直接报错，不建立无效连接
+  std::string systemPrompt;
+  buildSystemPrompt(systemPrompt);
+  if (!systemFile.empty()) {
+    std::string extra;
+    bool truncated = false;
+    if (!loadSystemPromptFile(systemFile, extra, truncated)) {
+      writeErr("bt_agent: --sys 文件读取失败：" + systemFile + "\n");
+      return 1;
+    }
+    systemPrompt += "\n\n# 项目说明（--sys " + systemFile + "）\n";
+    systemPrompt += "以下是项目/环境说明，回答和操作时优先遵循其中的约定：\n\n";
+    systemPrompt += extra;
+    if (!extra.empty() && extra.back() != '\n') systemPrompt += '\n';
+    printDim("bt_agent: 已加载 --sys 文件 " + systemFile + "\n");
+    if (truncated) printYellow("bt_agent: 文件超过 256 KB，已截断\n");
   }
 
   AgentEndpoint ep = endpointFromAppUrl(appUrl, "");
@@ -1318,8 +1673,6 @@ int runAgentTool(int argc, char** argv) {
   ConsoleUtf8Guard consoleUtf8;
 #endif
 
-  std::string systemPrompt;
-  buildSystemPrompt(systemPrompt);
   json::Value messages = json::Value::arr();
   {
     json::Value sys = json::Value::obj();
@@ -1423,10 +1776,8 @@ int runAgentTool(int argc, char** argv) {
     std::string line;
     for (;;) {
       writeAll("\n");
-      printDim("> ");
-      std::fflush(stdout);
-      if (g_interrupted.load() || !std::getline(std::cin, line)) {
-        writeAll("\n");
+      // 用 UTF-8 感知的行编辑读，退格按整字删除（中文不会留下半个字）
+      if (!readLineUtf8("\x1b[2m> \x1b[0m", line)) {
         quit = true;
         break;
       }

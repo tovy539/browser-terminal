@@ -36,14 +36,16 @@
 | 分类 | 能做什么 |
 |---|---|
 | 终端 | 多标签、上下左右四向分屏、拖动分屏线、可调滚动缓存、断线重连、多端实时同步 |
+| 界面 | 右上角功能图标支持左右拖动排序（设置 / 退出固定）；设置 → 基础设置里可逐项开关显隐、直接打开，顺序与显隐随共享状态同步 |
 | 远程 | 保存 SSH 连接（密码 / 私钥 / 系统密钥）、一键从浏览器打开远程 shell |
 | 信标 | 把 NAT 后的路由器 / NAS / 树莓派反向接入，无需公网 IP、无需端口映射 |
+| 映射 | 本机 / 信标之间的端口映射，支持信标 → 信标，主界面右上角统一管理 |
 | 文件 | 本机、SSH、信标三方两栏互传；`bt_download` / `bt_upload` 命令行；拖拽上传 |
 | 运维 | 服务管理（启停/日志/保活）、进程管理器、定时任务（系统 crontab）、主机指标 |
 | 网页 | 服务端无头 Chromium 远程操作、Cookie 导出、把本机端口反代成 `/svc/<名字>/` |
 | 开发 | 在终端里 `bt_cs` 直接打开 code-server；`bt_agent` 用自然语言让 AI 执行命令 |
 | 媒体 | 终端内渲染图片（SIXEL / iTerm2 协议）、新页面播放音视频、终端内逐帧播放 |
-| 安全 | 访问密码 + HttpOnly Cookie、默认 HTTPS、单用户部署 |
+| 安全 | 访问密码 + 2FA（TOTP）、`HttpOnly; Secure; SameSite=Strict` Cookie、默认 HTTPS、安全响应头、单用户部署 |
 
 ## 快速开始
 
@@ -303,13 +305,13 @@ bt_cs /path/to/file   # 打开文件所在目录并定位到该文件
 
 ## 信标（Beacon）
 
-信标用于把**没有公网 IP、无法端口映射**的设备（家里的 NAS、树莓派、路由器）反向接入本服务：设备主动连服务端，之后就能在面板里给它开终端、传文件、做双向端口映射。
+信标用于把**没有公网 IP、无法端口映射**的设备（家里的 NAS、树莓派、路由器）反向接入本服务：设备主动连服务端，之后就能在面板里给它开终端、传文件，并在全局端口映射里把它作为源设备或目标设备。
 
 点标签栏的 ⚓ 打开信标面板：
 
 1. **下载**：选系统和架构，得到预置了 wss 地址和接入令牌的压缩包（Windows 是 `beacon-<target>.zip`，Linux 是 `beacon-<target>.tar.gz`），解压后直接运行；
 2. **接入**：设备首次连上后，该令牌即与它的 id 绑定，面板自动换一个新令牌给下一台设备；
-3. **管理**：改名、查看在线状态、解除绑定、在线更新、配置端口映射。
+3. **管理**：改名、查看在线状态、解除绑定、在线更新。
 
 程序特点：
 
@@ -317,20 +319,29 @@ bt_cs /path/to/file   # 打开文件所在目录并定位到该文件
 - 默认 `"insecure": true` 跳过自签名证书校验（连接始终是 wss/TLS）；要严格校验就改成 `false` 或配置 `ca`；
 - 配置来自同目录或当前目录的 `beacon.json`，命令行参数 / 环境变量优先（`--url` `--token` `--name` `--ca` `--insecure` `--debug` `--daemon` 等），命令行给出的字段会写回配置；
 - 同一配置目录只允许跑一个实例（`beacon.lock`），避免同 id 互踢；
-- 自动指数退避重连（2s → 60s），服务端 60 秒收不到心跳才判离线；端口映射跟着 id 走，重连自动恢复；
-- **在线更新**（1.3.0+）：面板会给旧版本显示「更新」，点一下推送新程序并自动重启，只替换程序和 `bin/`，保留 `beacon.json`（设备 id、令牌、名称、映射都不变）；
+- 自动指数退避重连（2s → 60s），服务端 60 秒收不到心跳才判离线；端口映射按设备引用，信标重连后自动恢复；
+- **在线更新**（1.3.0+）：面板会给旧版本显示「更新」，点一下推送新程序并自动重启，只替换程序和 `bin/`，保留 `beacon.json`（设备 id、令牌、名称不变），服务端端口映射按设备 id 自动恢复；
 - **命令行**（1.1.0+）：新建标签 →「已接入信标」→ 选设备，即可打开可交互的 pty（`vim` / `htop` / 颜色都正常）；
 - **`bt_upload` / `bt_download`**（1.2.0+）：信标包里自带这两个命令，启动 shell 时会自动加入 `PATH`；文件读写走已有的 WebSocket，不需要 ssh/scp，也不需要额外开端口。
 
-**端口映射**（点开某台信标配置）：
+**端口映射**（主界面右上角的插头图标）：
 
-- **信标端口 → 服务端**：在服务器上监听端口，转发到信标设备的某端口（类似 `ssh -R`）；
-- **服务端端口 → 信标设备**：在信标设备上监听端口，转发到服务器所在机器的某端口（类似 `ssh -L`）；
+- 一条映射由 **访问 → 源设备:监听端口 → 目标设备:目标端口** 组成；
+- 源设备 / 目标设备都可以选 **本机** 或 **任意一台信标**，因此可以直接配「信标2:60022 → 信标1:60022」；
+- 源端负责监听，目标端是流量最终到达的设备；目标地址默认 `127.0.0.1`，也可以手填目标设备所在局域网的其他机器；
+- 不同设备可以监听同一个端口号（例如本机和信标2 都监听 60022），只有同一台设备上的同端口才会冲突；
+- 停用的映射不占用端口，启用时再校验；设备被解绑后映射保留为「设备已删除」，可手动清理；
+- 列表支持拖动每行左侧的把手排序，顺序保存在 `data/port-mappings.json`，刷新/重启后保持；
+- 信标只主动连服务端，所以信标 ↔ 信标的流量仍经服务端中转，不是 P2P；
 - 监听地址默认 `127.0.0.1`（仅本机可访问）；需要对外时改成 `0.0.0.0`，并自行确保防火墙和鉴权。
+
+![端口映射](docs/screenshots/port-mapping.png)
+
+![添加端口映射](docs/screenshots/port-mapping-form.png)
 
 **构建**：源码和交叉编译脚本在 [satellite/](satellite/)，`./satellite/build.sh` 会构建 5 个目标到 `satellite/dist/`（二进制不入库，首次使用前需要构建一次；`./satellite/build.sh local-tools` 只构建本机 `bt_agent`）。
 
-令牌与映射数据保存在 `data/satellite-token.txt`、`data/satellites.json`、`data/satellite-mappings.json`（均已 gitignore）。
+令牌与映射数据保存在 `data/satellite-token.txt`、`data/satellites.json`、`data/port-mappings.json`（均已 gitignore）；旧的 `data/satellite-mappings.json` 会在首次启动时自动迁移。
 
 ![信标面板](docs/screenshots/beacon.png)
 
@@ -342,10 +353,12 @@ bt_cs /path/to/file   # 打开文件所在目录并定位到该文件
 bt_agent 今天天气怎么样
 bt_agent 帮我实现一个俄罗斯方块
 bt_agent --model gpt-4o-mini 看一下磁盘占用
+bt_agent --sys AGENTS.md 按项目约定改一下登录页
 ```
 
 - Agent 主循环跑在 **`bt_agent` 进程里**（工具执行在窗口所在的机器上：本机 / SSH / 信标），服务端只做无状态代理；
 - 模型通过 **设置 → OpenAI 接口** 配置：接口地址（OpenAI 兼容）、API Key、模型、是否允许联网搜索 / 抓取网页。**API Key 只保存在服务端**（`.run/agent-config.json`，权限 600），不会回传到浏览器；
+- `--sys <文件>` 会把指定文件（相对路径按当前目录解析）的内容追加到系统提示词，适合放项目约定 / 背景说明；不传则不读取任何文件。文件超过 256 KB 会截断并提示；
 - 能执行命令、读 / 写文件、联网搜索；执行命令和写文件会在终端里**逐次确认**（`--yes` 可跳过，危险）；
 - 回答完显示 `> ` 提示符，可以继续追问，上下文连续；`Ctrl+C` 或 `exit` 结束；
 - 也支持远程：SSH 设备会自动下发对应架构的 `bt_agent`（Linux），信标同理。
@@ -397,7 +410,11 @@ bt_vidcat --text demo.mp4                    # chafa 字符画
 | `TLS_KEY` / `TLS_CERT` | `certs/server.key` / `.crt` | 证书路径 |
 | `ACCESS_PASSWORD` | 读 `.access_password` | 访问密码；设置后不再读文件 |
 | `ACCESS_PASSWORD_FILE` | `.access_password` | 密码文件路径 |
-| `AUTH_COOKIE_MAX_AGE_DAYS` | `30` | 登录 Cookie 有效期（天） |
+| `AUTH_COOKIE_MAX_AGE_DAYS` | `7` | 登录 Cookie / 令牌有效期（天） |
+| `DISABLE_2FA` | `0` | 设为 `1` 时关闭 2FA，登录只校验密码 |
+| `TOTP_SECRET` | 无 | TOTP 密钥（base32）；设置后不再读文件 |
+| `TOTP_SECRET_FILE` | `.run/totp-secret` | TOTP 密钥文件路径 |
+| `LOGIN_FAILURE_LOG` | `.run/login-failures.log` | 登录失败日志路径 |
 | `SM_ROOT` | 仓库根 | 服务管理的数据根（其下需有 `data/`） |
 | `SHARED_STATE_FILE` | `.run/shared-app-state.json` | 共享布局 / 会话状态 |
 | `SSH_PROFILES_FILE` | `.run/ssh-profiles.json` | SSH 配置与凭据 |
@@ -416,10 +433,12 @@ bt_vidcat --text demo.mp4                    # chafa 字符画
 | `.run/shared-app-state.json` | 标签、分屏、主题等共享状态 | `600` |
 | `.run/ssh-profiles.json` | SSH 配置与保存的凭据 | `600` |
 | `.run/agent-config.json` | `bt_agent` 的 API Key / 模型设置 | `600` |
+| `.run/totp-secret` | 2FA TOTP 密钥 | `600` |
+| `.run/login-failures.log` | 登录失败日志（时间 / 原因 / IP / UA） | `600` |
 | `.run/code-server/<设备>/` | code-server 日志 | — |
 | `data/services.db` | 服务管理（SQLite） | `600` |
 | `data/cron.db` | 定时任务执行日志（SQLite） | `600` |
-| `data/satellite-token.txt` / `satellites.json` / `satellite-mappings.json` | 信标令牌、设备、端口映射 | `600` |
+| `data/satellite-token.txt` / `satellites.json` / `port-mappings.json` | 信标令牌、设备、端口映射 | `600` |
 | `data/file-transfer-jobs.json` | 传输任务 | `600` |
 | `data/logs/` | 各服务日志 | 目录 `700`，文件 `600` |
 
@@ -475,9 +494,13 @@ npm install --include=dev
 这是一个**单用户**工具：登录后就是服务器上运行该进程的用户（通常是 root）的 shell，没有多租户隔离。
 
 - 一定要设置强访问密码；默认会自动生成，但也可以显式指定：`ACCESS_PASSWORD='...' ./run.sh start`；
+- **登录默认需要密码 + 2FA 同时验证**：服务端**先校验 TOTP 动态码**，2FA 不通过就不会比对密码；密码错误也不再锁定账号。设置 `DISABLE_2FA=1` 可关闭 2FA，只校验密码（不建议长期关闭）。首次启动会自动生成 TOTP 密钥并在日志打印 `otpauth://` 地址，请用验证器添加；密钥保存在 `.run/totp-secret`，也可通过 `TOTP_SECRET` 指定；2FA 错误或密码错误都会追加到 `.run/login-failures.log`（含本地时间、原因、来源 IP、UA，不记录密码/验证码，超过 5MB 轮转为 `.1`）；
+- 需要重新绑定验证器时运行 `./run.sh qr`（或 `./run.sh 2fa-qr`），会打印当前 otpauth 地址和终端二维码；
+- **登录令牌 7 天过期**：服务端在 `verifyToken` 里校验令牌的 `exp`，默认 7 天（`AUTH_COOKIE_MAX_AGE_DAYS` 可调）；Cookie 的 `Max-Age` 同步为 7 天，过期后 `/api/auth/check` 和 WebSocket 都会拒绝；旧格式令牌按 `iat + 7 天` 兼容。 已建立的 WebSocket 到点会被服务端以 4001 关闭，客户端自动刷新回登录页；带过期/无效 Cookie 的 WS 连接会被立即拒绝。
+- 默认发送 `Strict-Transport-Security`、`X-Frame-Options: DENY`、`Content-Security-Policy`、`X-Content-Type-Options: nosniff`，并关闭 `X-Powered-By`；CSP 对 `/code/`（code-server）和 `/svc/`（反代服务）跳过，避免误伤上游页面；
 - 暴露到公网时，建议只开 HTTPS，并配合防火墙 / 反向代理的额外认证与访问控制；
 - 不要用 root 跑不必要的场景；更稳妥的是用专用用户运行服务，再按需授权；
-- 信标端口映射默认只监听 `127.0.0.1`；改成 `0.0.0.0` 前确认防火墙和鉴权；
+- 端口映射默认只监听 `127.0.0.1`；改成 `0.0.0.0` 前确认防火墙和鉴权；
 - SSH 密码 / 私钥保存在 `.run/ssh-profiles.json`（600）；能免密登录时优先用系统密钥；
 - `bt_agent --yes` 会跳过命令确认，只在完全信任任务时使用；
 - `.access_password`、`certs/*.key`、`data/*`、`.run/*` 都已在 `.gitignore` 中，不要把整个目录（含这些文件）打包上传到公开位置。
@@ -520,7 +543,8 @@ browser-terminal/
 ├── server/            # 后端：Express + ws + node-pty
 │   ├── pty-manager.ts # 终端会话、分屏、scrollback
 │   ├── ssh-*.ts       # SSH 连接、指标、凭据
-│   ├── satellite.ts   # 信标接入、端口映射
+│   ├── satellite.ts   # 信标接入
+│   ├── port-mappings.ts # 全局端口映射（本机 / 信标互通）
 │   ├── file-transfer/ # 三方文件互传任务
 │   ├── headless-browser.ts / browser-*.ts
 │   ├── service-manager/  # 嵌入式服务管理（SQLite）

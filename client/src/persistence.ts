@@ -1,10 +1,13 @@
-import type {
-  AppState,
-  LayoutNode,
-  PaneConnection,
-  TabBarPosition,
-  TabState,
-  VisualStyle,
+import {
+  DEFAULT_TAB_ACTION_ORDER,
+  TAB_ACTION_KEYS,
+  type AppState,
+  type LayoutNode,
+  type PaneConnection,
+  type TabActionKey,
+  type TabBarPosition,
+  type TabState,
+  type VisualStyle,
 } from './types';
 import { defaultThemePalette, normalizeThemePalette } from './theme-color';
 import { parseScrollbackLinesFromState } from './terminal-scrollback';
@@ -82,6 +85,50 @@ function validateTab(v: unknown): TabState | null {
   };
 }
 
+export function normalizeHiddenTabActions(v: unknown): TabActionKey[] {
+  const out: TabActionKey[] = [];
+  if (Array.isArray(v)) {
+    for (const x of v) {
+      if (
+        typeof x === 'string' &&
+        (TAB_ACTION_KEYS as readonly string[]).includes(x) &&
+        !out.includes(x as TabActionKey)
+      ) {
+        out.push(x as TabActionKey);
+      }
+    }
+  }
+  return out;
+}
+
+export function normalizeTabActionOrder(v: unknown): TabActionKey[] {
+  const out: TabActionKey[] = [];
+  if (Array.isArray(v)) {
+    for (const x of v) {
+      if (
+        typeof x === 'string' &&
+        (TAB_ACTION_KEYS as readonly string[]).includes(x) &&
+        !out.includes(x as TabActionKey)
+      ) {
+        out.push(x as TabActionKey);
+      }
+    }
+  }
+  for (const key of TAB_ACTION_KEYS) {
+    if (out.includes(key)) continue;
+    const desired = TAB_ACTION_KEYS.indexOf(key);
+    let at = out.length;
+    for (let i = 0; i < out.length; i++) {
+      if (TAB_ACTION_KEYS.indexOf(out[i]) > desired) {
+        at = i;
+        break;
+      }
+    }
+    out.splice(at, 0, key);
+  }
+  return out;
+}
+
 function validateAppState(v: unknown): AppState | null {
   if (!v || typeof v !== 'object') return null;
   const o = v as Record<string, unknown>;
@@ -116,6 +163,8 @@ function validateAppState(v: unknown): AppState | null {
     themeBackground: theme.background,
     themeUi: theme.ui,
     themeText: theme.text,
+    tabActionOrder: normalizeTabActionOrder(o.tabActionOrder),
+    hiddenTabActions: normalizeHiddenTabActions(o.hiddenTabActions),
   };
 }
 
@@ -150,6 +199,8 @@ export function createDefaultAppState(): AppState {
     hideHintBar: false,
     hideTabBar: false,
     visualStyle: 'flat',
+    tabActionOrder: [...DEFAULT_TAB_ACTION_ORDER],
+    hiddenTabActions: [],
     ...(() => {
       const t = defaultThemePalette();
       return {
