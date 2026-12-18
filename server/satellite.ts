@@ -583,6 +583,7 @@ interface SpeedTest {
   peakBps: number;
   error: string | null;
   timer: NodeJS.Timeout | null;
+  limitTimer: NodeJS.Timeout | null;
   pump: NodeJS.Timeout | null;
   /** 上行时给信标发回执，让它在途不超过 1MB */
   ackTimer: NodeJS.Timeout | null;
@@ -711,6 +712,7 @@ export function startSpeedTest(satelliteId: string, dir: 'down' | 'up'): { ok: b
     peakBps: 0,
     error: null,
     timer: null,
+    limitTimer: null,
     pump: null,
     ackTimer: null,
   };
@@ -725,6 +727,12 @@ export function startSpeedTest(satelliteId: string, dir: 'down' | 'up'): { ok: b
     test.bps = computeBps(test);
     if (test.bps > test.peakBps) test.peakBps = test.bps;
   }, 250);
+  // 不手动停止时最多测 60 秒，避免长时间占满链路。
+  test.limitTimer = setTimeout(() => {
+    if (speedTest !== test || !test.running) return;
+    stopSpeedTest();
+  }, 60_000);
+  test.limitTimer.unref?.();
   if (dir === 'down') {
     pumpSpeedDown(conn, test);
   } else {
@@ -745,6 +753,10 @@ export function stopSpeedTest(): { ok: boolean } {
   if (test.timer) {
     clearInterval(test.timer);
     test.timer = null;
+  }
+  if (test.limitTimer) {
+    clearTimeout(test.limitTimer);
+    test.limitTimer = null;
   }
   if (test.pump) {
     clearTimeout(test.pump);

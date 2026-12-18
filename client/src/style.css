@@ -5223,3 +5223,462 @@ select.form-input {
   font-size: 12px;
   line-height: 1.4;
 }
+
+/* ===== 信标打洞 ===== */
+.sat-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.sat-block-head h3 {
+  margin: 0;
+}
+
+.sat-hole-overlay {
+  z-index: 1010;
+}
+
+.sat-hole-progress-overlay {
+  z-index: 1011;
+}
+
+.sat-hole-dialog {
+  width: min(900px, 96vw);
+}
+
+.sat-hole-progress-dialog {
+  width: min(860px, 96vw);
+  height: min(64vh, 560px);
+  max-height: 70vh;
+}
+
+.sat-hole-progress-dialog .satellite-body {
+  overflow: hidden;
+}
+
+/* 准备步骤只有一个下载块可见：让它撑满剩余高度，命令输入框继续填满块内空间 */
+.sat-hole-progress-dialog .sat-hole-dl {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.sat-hole-progress-dialog .sat-hole-dl[hidden] {
+  display: none;
+}
+
+.sat-hole-progress-dialog .sat-hole-cmd {
+  flex: 1 1 auto;
+  min-height: 80px;
+  max-height: none;
+  resize: none;
+}
+
+/* 打洞/验证步骤让日志撑满，避免底部空白 */
+.sat-hole-progress-dialog .sat-hole-logs {
+  flex: 1 1 auto;
+  min-height: 80px;
+  max-height: none;
+}
+
+.sat-hole-subtitle {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--theme-text-subtle);
+}
+
+.sat-hole-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sat-hole-item,
+.sat-hole-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid var(--theme-ui-border-subtle);
+  border-radius: 8px;
+  background: var(--theme-ui-panel);
+  padding: 9px 11px;
+  min-width: 0;
+}
+
+.sat-hole-item {
+  cursor: pointer;
+}
+
+.sat-hole-item:hover {
+  border-color: var(--theme-ui-border);
+}
+
+.sat-hole-item-main,
+.sat-hole-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.sat-hole-item-main strong,
+.sat-hole-row-main strong {
+  font-size: 13px;
+  color: var(--theme-text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sat-hole-item-main small,
+.sat-hole-row-main small {
+  font-size: 11.5px;
+  color: var(--theme-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sat-hole-host {
+  font-family: ui-monospace, monospace;
+  color: var(--theme-text-subtle) !important;
+}
+
+.sat-hole-badge {
+  flex: 0 0 auto;
+  font-size: 11px;
+  border-radius: 999px;
+  padding: 2px 8px;
+  border: 1px solid var(--theme-ui-border-subtle);
+  color: var(--theme-text-muted);
+  background: var(--theme-ui-control);
+  white-space: nowrap;
+}
+
+.sat-hole-badge-running {
+  color: #9fe6a7;
+  border-color: #4caf5066;
+  background: #4caf501f;
+}
+
+.sat-hole-badge-error {
+  color: #ffb4b4;
+  border-color: #7a4040;
+  background: #7a404022;
+}
+
+.sat-hole-badge-downloading,
+.sat-hole-badge-tunnel,
+.sat-hole-badge-access,
+.sat-hole-badge-testing {
+  color: #ffe08a;
+  border-color: #8a7430;
+  background: #8a743022;
+}
+
+.sat-hole-row-actions {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+}
+
+.sat-hole-row-actions .btn-secondary {
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+.sat-hole-form-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.sat-hole-form-grid .settings-field {
+  flex: 1 1 150px;
+  min-width: 120px;
+}
+
+.sat-hole-form-grid .sat-hole-port {
+  width: 130px;
+}
+
+.sat-hole-form .sat-hint {
+  margin: 10px 0 0;
+}
+
+.sat-hole-phase {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--theme-text-muted);
+}
+
+.sat-hole-dl {
+  border: 1px solid var(--theme-ui-border-subtle);
+  border-radius: 8px;
+  padding: 9px 11px;
+  background: var(--theme-ui-panel);
+}
+
+.sat-hole-dl-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+}
+
+.sat-hole-dl-status {
+  color: var(--theme-text-subtle);
+  font-size: 11.5px;
+}
+
+.sat-hole-dl-status.is-error {
+  color: #ffb4b4;
+}
+
+.sat-hole-dl-url,
+.sat-hole-dl-dest {
+  margin-top: 3px;
+  font-family: ui-monospace, monospace;
+  font-size: 10.5px;
+  color: var(--theme-text-subtle);
+  word-break: break-all;
+}
+
+.sat-hole-bar {
+  margin-top: 7px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--theme-ui-control);
+  overflow: hidden;
+}
+
+.sat-hole-bar span {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: inherit;
+  background: var(--theme-accent);
+  transition: width 0.2s ease;
+}
+
+.sat-hole-logs {
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid var(--theme-ui-border-subtle);
+  border-radius: 8px;
+  background: #171717;
+  color: #c8c8c8;
+  padding: 8px 10px;
+  font-family: ui-monospace, monospace;
+  font-size: 10.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.sat-hole-success {
+  border: 1px solid #4caf5066;
+  background: #4caf5018;
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.sat-hole-success p {
+  margin: 0;
+  font-size: 13px;
+}
+
+.sat-hole-success code {
+  font-family: ui-monospace, monospace;
+  color: #9fe6a7;
+  word-break: break-all;
+}
+
+.sat-hole-success-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.sat-hole-speed-stat {
+  font-size: 12px;
+  color: var(--theme-text-muted);
+}
+
+.sat-hole-error {
+  margin: 0;
+  padding: 9px 11px;
+  border: 1px solid #7a4040;
+  border-radius: 8px;
+  background: #7a404018;
+  color: #ffb4b4;
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@media (max-width: 640px) {
+  .sat-hole-row {
+    flex-wrap: wrap;
+  }
+  .sat-hole-row-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}
+
+/* 打洞创建/编辑弹层：布局对齐端口映射表单 */
+.sat-hole-form-overlay {
+  z-index: 1012;
+}
+
+.sat-hole-form-dialog {
+  width: min(460px, 100%);
+}
+
+.sat-hole-form-warn {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #d9a44118;
+  border: 1px solid #d9a44155;
+  color: #e0b45a;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+@media (max-width: 640px) {
+  .sat-hole-form-dialog {
+    width: 100%;
+  }
+}
+
+/* 打洞四步进度 */
+.sat-hole-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.sat-hole-step {
+  position: relative;
+  padding: 7px 6px;
+  text-align: center;
+  font-size: 11.5px;
+  border-radius: 7px;
+  border: 1px solid var(--theme-ui-border-subtle);
+  background: var(--theme-ui-control);
+  color: var(--theme-text-subtle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sat-hole-step.is-active {
+  border-color: var(--theme-accent);
+  color: var(--theme-text-strong);
+  background: var(--theme-accent-soft);
+}
+
+.sat-hole-step.is-done {
+  border-color: #4caf5066;
+  color: #9fe6a7;
+  background: #4caf5018;
+}
+
+.sat-hole-step.is-error {
+  border-color: #7a4040;
+  color: #ffb4b4;
+  background: #7a404018;
+}
+
+.sat-hole-cmd {
+  display: block;
+  width: 100%;
+  min-height: 68px;
+  max-height: 130px;
+  margin: 8px 0 0;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: #171717;
+  border: 1px solid var(--theme-ui-border-subtle);
+  color: #e6e6e6;
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
+.sat-hole-dl-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.sat-hole-dl-actions .btn-primary,
+.sat-hole-dl-actions .btn-secondary {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+/* 打洞行操作：图标按钮紧凑排列 */
+.sat-hole-row-actions .sat-hole-toggle,
+.sat-hole-row-actions .sat-hole-edit,
+.sat-hole-row-actions .sat-hole-del {
+  padding: 0;
+}
+
+.sat-hole-row-actions .sat-hole-toggle svg,
+.sat-hole-row-actions .sat-hole-edit svg,
+.sat-hole-row-actions .sat-hole-del svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
+
+/* 打洞步骤可点击查看：已通过或当前第一个未通过步骤 */
+.sat-hole-step.is-clickable {
+  cursor: pointer;
+}
+
+.sat-hole-step.is-clickable:hover {
+  border-color: var(--theme-ui-border);
+  color: var(--theme-text);
+}
+
+.sat-hole-step.is-viewing {
+  outline: 2px solid var(--theme-accent);
+  outline-offset: 1px;
+}
+
+/* 打洞行：状态跟在洞名字后面，摘要左侧标注访问方向 */
+.sat-hole-name-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.sat-hole-name-line strong {
+  min-width: 0;
+}
+
+.sat-hole-access-prefix {
+  color: var(--theme-text-subtle);
+}

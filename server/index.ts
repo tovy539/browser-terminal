@@ -70,6 +70,7 @@ import { registerCronRoutes } from './cron-routes.js';
 import { registerProcessRoutes } from './process-routes.js';
 import { registerBrowserRoutes } from './browser-routes.js';
 import { registerSatelliteRoutes } from './satellite-routes.js';
+import { registerBeaconHoleRoutes } from './beacon-hole-routes.js';
 import { registerPortMappingRoutes } from './port-mapping-routes.js';
 import { handleAgentUpgrade, registerAgentRoutes } from './agent-routes.js';
 import { addViewer, handleSatelliteUpgrade } from './satellite.js';
@@ -271,6 +272,7 @@ registerCronRoutes(app);
 registerProcessRoutes(app);
 registerBrowserRoutes(app);
 registerSatelliteRoutes(app);
+registerBeaconHoleRoutes(app);
 registerPortMappingRoutes(app);
 initPortMappings();
 registerVideoRoutes(app);
@@ -318,6 +320,9 @@ const wss = new WebSocketServer({
 });
 
 httpServer.on('upgrade', (req, socket, head) => {
+  // 反代 upgrade 监听器先执行，proxy.ws 可能把 req.url 改成 /ws；
+  // 已处理过的请求这里必须跳过，否则同一个 socket 会被再次当成 /ws。
+  if ((req as typeof req & { __btProxyHandled?: boolean }).__btProxyHandled) return;
   const pathname = (req.url ?? '').split('?')[0];
   if (pathname === '/ws/satellite') {
     handleSatelliteUpgrade(req, socket, head);

@@ -333,6 +333,11 @@ export function registerProxyRoutes(app: Express, server: Server): void {
     }
     const basePath = entry.basePath ?? '/';
     (req as unknown as Request & { proxySlug?: string }).proxySlug = slug;
+    // 标记已由反代处理：proxy.ws 会把 req.url 改成上游路径（常见是 /ws），
+    // 如果后面的通用 upgrade 监听器再看到 /ws，会把同一个 socket 当成
+    // browser-terminal 自己的 WebSocket 再处理一次，客户端就会收到混合帧
+    // （Invalid frame header / FIN must be set）。
+    (req as unknown as Request & { __btProxyHandled?: boolean }).__btProxyHandled = true;
     req.url = upstreamPath(basePath, rest);
     proxy.ws(req, socket, head, { target: targetOf(entry) }, () => socket.destroy());
   });

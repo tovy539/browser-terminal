@@ -38,7 +38,7 @@
 | 终端 | 多标签、上下左右四向分屏、拖动分屏线、可调滚动缓存、断线重连、多端实时同步 |
 | 界面 | 右上角功能图标支持左右拖动排序（设置 / 退出固定）；设置 → 基础设置里可逐项开关显隐、直接打开，顺序与显隐随共享状态同步 |
 | 远程 | 保存 SSH 连接（密码 / 私钥 / 系统密钥）、一键从浏览器打开远程 shell |
-| 信标 | 把 NAT 后的路由器 / NAS / 树莓派反向接入，无需公网 IP、无需端口映射 |
+| 信标 | 把 NAT 后的路由器 / NAS / 树莓派反向接入，无需公网 IP、无需端口映射；支持 cloudflared 打洞（双端下载、进度、连通测试） |
 | 映射 | 本机 / 信标之间的端口映射，支持信标 → 信标，主界面右上角统一管理 |
 | 文件 | 本机、SSH、信标三方两栏互传；`bt_download` / `bt_upload` 命令行；拖拽上传 |
 | 运维 | 服务管理（启停/日志/保活）、进程管理器、定时任务（系统 crontab）、主机指标 |
@@ -436,6 +436,7 @@ bt_vidcat --text demo.mp4                    # chafa 字符画
 | `.run/totp-secret` | 2FA TOTP 密钥 | `600` |
 | `.run/login-failures.log` | 登录失败日志（时间 / 原因 / IP / UA） | `600` |
 | `.run/code-server/<设备>/` | code-server 日志 | — |
+| `data/beacon-holes.json` | 信标打洞配置 | `600` |
 | `data/services.db` | 服务管理（SQLite） | `600` |
 | `data/cron.db` | 定时任务执行日志（SQLite） | `600` |
 | `data/satellite-token.txt` / `satellites.json` / `port-mappings.json` | 信标令牌、设备、端口映射 | `600` |
