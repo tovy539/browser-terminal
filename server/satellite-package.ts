@@ -183,6 +183,28 @@ function readIfExists(file: string): Buffer | null {
   }
 }
 
+function remoteAgentPackageEntry(target: string): Entry | null {
+  const windows = target.startsWith('windows');
+  const file = path.join(
+    'bin',
+    windows ? `remote-agent-${target}.exe` : `remote-agent-${target}`,
+  );
+  const roots = process.env.SM_ROOT
+    ? [path.resolve(process.env.SM_ROOT), REPO_ROOT]
+    : [REPO_ROOT];
+  for (const root of roots) {
+    const data = readIfExists(path.join(root, file));
+    if (data) {
+      return {
+        name: windows ? 'bin/remote-agent.exe' : 'bin/remote-agent',
+        data,
+        mode: windows ? 0o644 : 0o755,
+      };
+    }
+  }
+  return null;
+}
+
 export function buildAnchorPackage(
   target: string,
   binary: Buffer,
@@ -195,6 +217,8 @@ export function buildAnchorPackage(
     { name: binName, data: binary, mode: windows ? 0o644 : 0o755 },
     { name: 'beacon.json', data: json, mode: 0o644 },
   ];
+  const remote = remoteAgentPackageEntry(target);
+  if (remote) entries.push(remote);
   if (windows) {
     return { data: zip(entries), filename: `beacon-${target}.zip`, contentType: 'application/zip' };
   }
@@ -223,6 +247,8 @@ export function buildBeaconUpdatePackage(target: string, binary: Buffer): Update
   const entries: Entry[] = [
     { name: binName, data: binary, mode: windows ? 0o644 : 0o755 },
   ];
+  const remote = remoteAgentPackageEntry(target);
+  if (remote) entries.push(remote);
   if (windows) return { data: zip(entries), binName, ext: 'zip' };
   return { data: tarGz(entries), binName, ext: 'tar.gz' };
 }

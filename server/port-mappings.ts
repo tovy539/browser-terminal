@@ -14,6 +14,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  cleanupCloudflaredAccessListener,
+  cleanupCloudflaredMappingOnDevice,
+  cloudflaredHoleView,
+  isCloudflaredHoleActive,
+  startCloudflaredHole,
+  stopCloudflaredHole,
+  stopCloudflaredHolesForSatellite,
+  type CloudflaredHoleSpec,
+  type CloudflaredHoleView,
+} from './cloudflared-holes.js';
+import {
   beaconListen,
   beaconUnlisten,
   isSatelliteOnline,
@@ -47,9 +58,12 @@ export type DeviceRef =
   | { kind: 'local' }
   | { kind: 'beacon'; satelliteId: string };
 
+export type MappingMode = 'direct' | 'cloudflared';
+
 interface PortMappingRecord {
   id: string;
   name: string;
+  mode: MappingMode;
   source: DeviceRef;
   bindAddr: string;
   bindPort: number;
@@ -57,6 +71,8 @@ interface PortMappingRecord {
   targetAddr: string;
   targetPort: number;
   enabled: boolean;
+  /** 内部临时映射（远控传输等），不持久化、不在普通列表展示 */
+  internal?: boolean;
 }
 
 export interface DeviceView {
@@ -70,6 +86,7 @@ export interface DeviceView {
 export interface PortMappingView {
   id: string;
   name: string;
+  mode: MappingMode;
   source: DeviceView;
   bind_addr: string;
   bind_port: number;
@@ -82,6 +99,8 @@ export interface PortMappingView {
   active_streams: number;
   /** 源设备或目标设备已经不存在（信标被解绑/换了 id） */
   orphan: boolean;
+  /** 打洞模式的实时状态；直接映射为 undefined */
+  hole?: CloudflaredHoleView;
 }
 
 export interface DeviceCatalog {
@@ -137,6 +156,7 @@ function normalizeRecord(raw: unknown): PortMappingRecord | null {
   return {
     id,
     name,
+    mode: o.mode === 'cloudflared' ? 'cloudflared' : 'direct',
     source,
     bindAddr,
     bindPort,
@@ -144,6 +164,7 @@ function normalizeRecord(raw: unknown): PortMappingRecord | null {
     targetAddr,
     targetPort,
     enabled: o.enabled !== false,
+    internal: o.internal === true,
   };
 }
 
@@ -163,6 +184,7 @@ function fromLegacy(raw: unknown): PortMappingRecord | null {
   return {
     id,
     name: String(o.name ?? '').trim().slice(0, 64) || `映射 ${bindPort}`,
+    mode: 'direct',
     source: forward ? { kind: 'beacon', satelliteId } : { kind: 'local' },
     bindAddr,
     bindPort,
@@ -215,14 +237,14 @@ function loadMappings(): PortMappingRecord[] {
 let mappings: PortMappingRecord[] = [];
 
 function saveMappings(): void {
-  writeMappings(mappings);
+  writeMappings(mappings.filter((m) => !m.internal));
 }
 
 // ---------------------------------------------------------------------------
 // 隧道抽象：本机 socket 和信标 WS 通道都包装成同一套接口
 // ---------------------------------------------------------------------------
 
-const LOW_WATER = 1 * 1024 * 1024;
+const LOW_WATER = 128 * 1024;
 const MAX_QUEUE_BYTES = 8 * 1024 * 1024;
 
 interface Tunnel {
@@ -534,9 +556,9 @@ function deviceView(ref: DeviceRef, sats: SatelliteView[]): { view: DeviceView; 
   };
 }
 
-export function listPortMappings(): PortMappingView[] {
+export function listPortMappings(includeInternal = false): PortMappingView[] {
   const sats = listSatellites();
-  return mappings.map((m) => {
+  return mappings.filter((m) => includeInternal || !m.internal).map((m) => {
     const src = deviceView(m.source, sats);
     const tgt = deviceView(m.target, sats);
     const rt = runtimeFor(m.id);
@@ -549,6 +571,18 @@ export function listPortMappings(): PortMappingView[] {
     } else if (orphan) {
       status = 'error';
       error = '设备已删除';
+    } else if (m.mode === 'cloudflared') {
+      const hole = cloudflaredHoleView(holeSpec(m));
+      if (hole.phase === 'error') {
+        status = 'error';
+        error = hole.error;
+      } else if (hole.phase === 'running') {
+        status = 'listening';
+        error = null;
+      } else {
+        status = 'waiting';
+        error = hole.error;
+      }
     } else {
       status = rt.status === 'stopped' ? 'waiting' : rt.status;
       error = rt.error;
@@ -556,6 +590,7 @@ export function listPortMappings(): PortMappingView[] {
     return {
       id: m.id,
       name: m.name,
+      mode: m.mode,
       source: src.view,
       bind_addr: m.bindAddr,
       bind_port: m.bindPort,
@@ -565,8 +600,9 @@ export function listPortMappings(): PortMappingView[] {
       enabled: m.enabled,
       status,
       error,
-      active_streams: rt.bridges.size,
+      active_streams: m.mode === 'cloudflared' ? 0 : rt.bridges.size,
       orphan,
+      hole: m.mode === 'cloudflared' ? cloudflaredHoleView(holeSpec(m)) : undefined,
     };
   });
 }
@@ -605,6 +641,19 @@ export function deviceCatalog(): DeviceCatalog {
 // ---------------------------------------------------------------------------
 // 输入解析 / 冲突
 // ---------------------------------------------------------------------------
+
+function holeSpec(m: PortMappingRecord): CloudflaredHoleSpec {
+  return {
+    id: m.id,
+    name: m.name,
+    source: m.source,
+    bindAddr: m.bindAddr,
+    bindPort: m.bindPort,
+    target: m.target,
+    targetAddr: m.targetAddr,
+    targetPort: m.targetPort,
+  };
+}
 
 function sameDevice(a: DeviceRef, b: DeviceRef): boolean {
   if (a.kind === 'local' && b.kind === 'local') return true;
@@ -667,10 +716,20 @@ function parseMapping(body: Record<string, unknown>, id?: string): ParseResult {
     return { error: '源和目标不能是同一设备的同一端口（会形成回环）' };
   }
   const name = String(body.name ?? '').trim().slice(0, 64) || `映射 ${bindPort}`;
+  const mode: MappingMode = body.mode === 'cloudflared' ? 'cloudflared' : 'direct';
+  if (mode === 'cloudflared') {
+    if (source.kind === 'local' && target.kind === 'local') {
+      return { error: '打洞模式至少需要一端是信标；本机到本机请用直接映射' };
+    }
+    if (sameDevice(source, target)) {
+      return { error: '打洞模式的源和目标不能是同一台设备' };
+    }
+  }
   return {
     record: {
       id: id ?? newId(),
       name,
+      mode,
       source,
       bindAddr,
       bindPort,
@@ -719,6 +778,12 @@ function clearTimers(rt: MappingRuntime): void {
 function stopMapping(m: PortMappingRecord): void {
   const rt = runtimeFor(m.id);
   clearTimers(rt);
+  if (m.mode === 'cloudflared') {
+    void stopCloudflaredHole(m.id);
+    rt.status = 'stopped';
+    rt.error = null;
+    return;
+  }
   if (rt.server) {
     try {
       rt.server.close();
@@ -731,6 +796,25 @@ function stopMapping(m: PortMappingRecord): void {
   for (const bridge of [...rt.bridges]) closeBridge(bridge);
   rt.status = 'stopped';
   rt.error = null;
+}
+
+function cleanupMappingDevices(m: PortMappingRecord): Promise<void> {
+  const tasks: Promise<void>[] = [];
+  for (const d of [m.source, m.target]) {
+    if (d.kind === 'beacon') tasks.push(cleanupCloudflaredMappingOnDevice(d.satelliteId, m.id));
+  }
+  return Promise.all(tasks).then(() => {});
+}
+
+function startBeaconSourceAfterCleanup(m: PortMappingRecord): void {
+  if (m.source.kind !== 'beacon') return;
+  const satelliteId = m.source.satelliteId;
+  void cleanupMappingDevices(m)
+    .then(() => cleanupCloudflaredAccessListener(satelliteId, m.bindAddr, m.bindPort))
+    .finally(() => {
+      if (!m.enabled || m.mode !== 'direct' || !mappings.includes(m)) return;
+      startBeaconSource(m);
+    });
 }
 
 function startMapping(m: PortMappingRecord): void {
@@ -747,8 +831,21 @@ function startMapping(m: PortMappingRecord): void {
     rt.error = '设备已删除';
     return;
   }
-  if (m.source.kind === 'local') startLocalSource(m);
-  else startBeaconSource(m);
+  if (m.mode === 'cloudflared') {
+    rt.status = 'waiting';
+    rt.error = null;
+    startCloudflaredHole(holeSpec(m));
+    return;
+  }
+  if (m.source.kind === 'local') {
+    void cleanupMappingDevices(m).finally(() => {
+      if (!m.enabled || m.mode !== 'direct' || !mappings.includes(m)) return;
+      startLocalSource(m);
+    });
+  } else {
+    // 先清掉可能残留的旧 cloudflared access（例如服务端重启丢了运行时），再让信标直接监听。
+    startBeaconSourceAfterCleanup(m);
+  }
 }
 
 function startLocalSource(m: PortMappingRecord): void {
@@ -919,7 +1016,8 @@ function onBeaconOnline(id: string): void {
     if (m.source.kind === 'beacon' && m.source.satelliteId === id) {
       const rt = runtimeFor(m.id);
       rt.listenAttempts = 0;
-      startBeaconSource(m);
+      if (m.mode === 'direct') startBeaconSourceAfterCleanup(m);
+      else startBeaconSource(m);
     }
     if (m.target.kind === 'beacon' && m.target.satelliteId === id) {
       const rt = runtimeFor(m.id);
@@ -929,8 +1027,21 @@ function onBeaconOnline(id: string): void {
 }
 
 function onBeaconOffline(id: string): void {
+  let changed = false;
   for (const m of mappings) {
     if (!m.enabled) continue;
+    const involved = (m.source.kind === 'beacon' && m.source.satelliteId === id) ||
+      (m.target.kind === 'beacon' && m.target.satelliteId === id);
+    if (!involved) continue;
+    if (m.mode === 'cloudflared') {
+      void stopCloudflaredHolesForSatellite(id);
+      m.enabled = false;
+      changed = true;
+      const rt = runtimeFor(m.id);
+      rt.status = 'waiting';
+      rt.error = '信标离线，请重新启动打洞';
+      continue;
+    }
     if (m.source.kind === 'beacon' && m.source.satelliteId === id) {
       const rt = runtimeFor(m.id);
       clearTimers(rt);
@@ -942,6 +1053,7 @@ function onBeaconOffline(id: string): void {
       if (rt.status === 'listening') rt.error = '目标信标离线';
     }
   }
+  if (changed) saveMappings();
 }
 
 function onBeaconRemoved(id: string): void {
@@ -960,12 +1072,58 @@ function onBeaconRemoved(id: string): void {
 // 初始化
 // ---------------------------------------------------------------------------
 
+/** 把旧的信标打洞记录迁移成 mode=cloudflared 的端口映射。 */
+function migrateLegacyHoles(): number {
+  const file = path.join(dataDir, 'beacon-holes.json');
+  if (!fs.existsSync(file)) return 0;
+  let migrated = 0;
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+    const list = Array.isArray(raw) ? raw : [];
+    const satIds = new Set(listSatellites().map((s) => s.id));
+    for (const item of list) {
+      const o = (item ?? {}) as Record<string, unknown>;
+      const satelliteId = String(o.satelliteId ?? '').trim();
+      if (!satelliteId || !satIds.has(satelliteId)) continue;
+      const bindAddr = validAddr(o.bindAddr) ?? '127.0.0.1';
+      const targetAddr = validAddr(o.targetAddr) ?? '127.0.0.1';
+      const bindPort = Number(o.bindPort ?? o.port);
+      const targetPort = Number(o.targetPort ?? o.port);
+      if (!validPort(bindPort) || !validPort(targetPort)) continue;
+      const localToBeacon = o.direction !== 'beacon-to-local';
+      const source: DeviceRef = localToBeacon ? { kind: 'local' } : { kind: 'beacon', satelliteId };
+      const target: DeviceRef = localToBeacon ? { kind: 'beacon', satelliteId } : { kind: 'local' };
+      if (mappings.some((m) => sameDevice(m.source, source) && sameDevice(m.target, target) && m.bindAddr === bindAddr && m.bindPort === bindPort && m.targetAddr === targetAddr && m.targetPort === targetPort)) continue;
+      mappings.push({
+        id: String(o.id ?? '').trim() || newId(),
+        name: String(o.name ?? '').trim().slice(0, 64) || `打洞 ${bindPort}`,
+        mode: 'cloudflared',
+        source,
+        bindAddr,
+        bindPort,
+        target,
+        targetAddr,
+        targetPort,
+        enabled: false,
+      });
+      migrated++;
+    }
+    if (migrated > 0) writeMappings(mappings);
+    fs.renameSync(file, `${file}.migrated-${Date.now()}`);
+    if (migrated > 0) console.log(`[port-mapping] 已迁移 ${migrated} 条旧打洞记录`);
+  } catch (e) {
+    console.error('[port-mapping] 迁移旧打洞记录失败：', e);
+  }
+  return migrated;
+}
+
 let initialized = false;
 
 export function initPortMappings(): void {
   if (initialized) return;
   initialized = true;
   mappings = loadMappings();
+  migrateLegacyHoles();
   setBeaconOpenHandler(handleBeaconOpen);
   setBeaconListenAckHandler(onListenAck);
   setSatelliteLifecycleHooks({
@@ -973,7 +1131,18 @@ export function initPortMappings(): void {
     offline: onBeaconOffline,
     removed: onBeaconRemoved,
   });
-  for (const m of mappings) if (m.enabled) startMapping(m);
+  let changed = false;
+  for (const m of mappings) {
+    if (m.mode === 'cloudflared' && m.enabled) {
+      // 打洞不随服务端重启静默拉起，要求用户手动启动并走进度。
+      m.enabled = false;
+      changed = true;
+    }
+    // 清掉上一个服务端进程留下的 cloudflared（无论当前模式是否已改成 direct）。
+    void cleanupMappingDevices(m);
+    if (m.enabled) startMapping(m);
+  }
+  if (changed) saveMappings();
   console.log(`[port-mapping] 已加载 ${mappings.length} 条端口映射`);
 }
 
@@ -988,16 +1157,17 @@ export function createMapping(
   if (!parsed.record) return { ok: false, error: parsed.error };
   const conflict = findConflict(parsed.record);
   if (conflict) return { ok: false, error: conflictMessage(parsed.record, conflict) };
+  if (parsed.record.mode === 'cloudflared') parsed.record.enabled = false;
   mappings.push(parsed.record);
   saveMappings();
-  startMapping(parsed.record);
+  if (parsed.record.mode !== 'cloudflared') startMapping(parsed.record);
   return { ok: true, mapping: listPortMappings().find((x) => x.id === parsed.record!.id) };
 }
 
-export function updateMapping(
+export async function updateMapping(
   id: string,
   body: Record<string, unknown>,
-): { ok: boolean; error?: string; mapping?: PortMappingView } {
+): Promise<{ ok: boolean; error?: string; mapping?: PortMappingView }> {
   const idx = mappings.findIndex((m) => m.id === id);
   if (idx < 0) return { ok: false, error: '映射不存在' };
   const old = mappings[idx];
@@ -1006,10 +1176,13 @@ export function updateMapping(
   const next = parsed.record;
   // 表单不再带「启用」勾选：更新时没传 enabled 就保持原状态，避免编辑名称把停用映射意外启用
   if (body.enabled === undefined) next.enabled = old.enabled;
+  // 打洞映射保存修改后回到待启动，由用户手动启动并查看进度。
+  if (next.mode === 'cloudflared') next.enabled = false;
   const conflict = findConflict(next, id);
   if (conflict) return { ok: false, error: conflictMessage(next, conflict) };
   const runtimeChanged =
     old.enabled !== next.enabled ||
+    old.mode !== next.mode ||
     old.bindAddr !== next.bindAddr ||
     old.bindPort !== next.bindPort ||
     old.targetAddr !== next.targetAddr ||
@@ -1020,6 +1193,11 @@ export function updateMapping(
     mappings[idx] = next;
     saveMappings();
   } else {
+    // 打洞切到直接映射时，必须先等 cloudflared 真正退出，否则旧 access 还占着源端口，
+    // 直接映射的监听会立刻报 Address in use。
+    if (old.mode === 'cloudflared') {
+      await stopCloudflaredHole(old.id);
+    }
     stopMapping(old);
     mappings[idx] = next;
     saveMappings();
@@ -1039,13 +1217,18 @@ export function deleteMapping(id: string): boolean {
   return true;
 }
 
-export function toggleMapping(
+export async function toggleMapping(
   id: string,
   enabled: boolean,
-): { ok: boolean; error?: string } {
+): Promise<{ ok: boolean; error?: string }> {
   const m = mappings.find((x) => x.id === id);
   if (!m) return { ok: false, error: '映射不存在' };
-  if (m.enabled === enabled) return { ok: true };
+  if (m.enabled === enabled) {
+    if (m.mode === 'cloudflared' && enabled && !isCloudflaredHoleActive(m.id)) {
+      startMapping(m);
+    }
+    return { ok: true };
+  }
   if (enabled && !m.enabled) {
     const next = { ...m, enabled: true };
     const conflict = findConflict(next, id);
@@ -1053,9 +1236,48 @@ export function toggleMapping(
   }
   m.enabled = enabled;
   saveMappings();
-  if (enabled) startMapping(m);
-  else stopMapping(m);
+  if (enabled) {
+    startMapping(m);
+  } else {
+    if (m.mode === 'cloudflared') await stopCloudflaredHole(m.id);
+    stopMapping(m);
+  }
   return { ok: true };
+}
+
+export function createInternalMapping(body: Record<string, unknown>): { ok: boolean; error?: string; mapping?: PortMappingView } {
+  const parsed = parseMapping(body);
+  if (!parsed.record) return { ok: false, error: parsed.error };
+  parsed.record.internal = true;
+  const conflict = findConflict(parsed.record);
+  if (conflict) return { ok: false, error: conflictMessage(parsed.record, conflict) };
+  mappings.push(parsed.record);
+  startMapping(parsed.record);
+  return { ok: true, mapping: listPortMappings(true).find((x) => x.id === parsed.record!.id) };
+}
+
+export function deleteInternalMapping(id: string): boolean {
+  const idx = mappings.findIndex((m) => m.id === id && m.internal);
+  if (idx < 0) return false;
+  stopMapping(mappings[idx]);
+  runtimes.delete(id);
+  mappings.splice(idx, 1);
+  return true;
+}
+
+export function cloudflaredHoleSpecFor(id: string): CloudflaredHoleSpec | null {
+  const m = mappings.find((x) => x.id === id);
+  return m && m.mode === 'cloudflared' ? holeSpec(m) : null;
+}
+
+export async function stopPortMappingHole(id: string): Promise<boolean> {
+  const m = mappings.find((x) => x.id === id);
+  if (!m) return false;
+  await stopCloudflaredHole(id);
+  const rt = runtimeFor(id);
+  rt.status = 'stopped';
+  rt.error = null;
+  return true;
 }
 
 function versionAtLeast(version: string, major: number, minor: number, patch = 0): boolean {

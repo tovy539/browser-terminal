@@ -8,6 +8,9 @@ import {
   type PortMappingInput,
   type PortMappingState,
   type PortMappingView,
+  type CloudflaredHoleView,
+  type HoleDownloadView,
+  type MappingMode,
 } from './port-mapping-api';
 
 function escapeHtml(s: string): string {
@@ -22,6 +25,15 @@ function deviceLabel(d: DeviceView): string {
   return d.name;
 }
 
+function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let v = n;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
 export class PortMappingUi {
   private listOverlay: HTMLElement;
   private formOverlay: HTMLElement;
@@ -34,7 +46,21 @@ export class PortMappingUi {
   private targetSelect: HTMLSelectElement;
   private bindLabel: HTMLElement;
   private targetLabel: HTMLElement;
+  private modeSelect: HTMLSelectElement;
   private warnEl: HTMLElement;
+  private holeOverlay: HTMLElement;
+  private holePhaseEl: HTMLElement;
+  private holeLogsEl: HTMLElement;
+  private holeSuccessEl: HTMLElement;
+  private holeErrorEl: HTMLElement;
+  private holeHostnameEl: HTMLElement;
+  private holeTargetTitleEl: HTMLElement;
+  private holeSourceTitleEl: HTMLElement;
+  private activeHoleId: string | null = null;
+  private holeTimer: ReturnType<typeof setInterval> | null = null;
+  private holeViewedStep: 'target' | 'source' | 'punch' | 'verify' | null = null;
+  private holeTargetCmdEdited: string | null = null;
+  private holeSourceCmdEdited: string | null = null;
   private state: PortMappingState | null = null;
   private editId: string | null = null;
   private editEnabled = true;
@@ -108,12 +134,67 @@ export class PortMappingUi {
                 <input class="pm-f-targetport" type="number" min="1" max="65535" placeholder="80" />
               </label>
             </div>
+            <label class="settings-field">
+              <span>连接方式</span>
+              <select class="pm-f-mode" aria-label="连接方式">
+                <option value="direct">直接映射</option>
+                <option value="cloudflared">cloudflared 打洞</option>
+              </select>
+              <p class="pm-route-hint pm-mode-hint">直接映射由服务端桥接；打洞模式在源端运行 access、目标端运行 tunnel，支持信标 ↔ 信标。</p>
+            </label>
             <p class="pm-warn" hidden></p>
             <div class="modal-footer">
               <button type="button" class="btn-secondary pm-form-cancel">取消</button>
               <button type="submit" class="btn-primary pm-form-submit">添加端口映射</button>
             </div>
           </form>
+        </div>
+      </div>
+      <div class="sat-hole-progress-overlay modal-overlay pm-hole-overlay" hidden>
+        <div class="modal satellite-dialog sat-hole-progress-dialog" role="dialog" aria-labelledby="pm-hole-title">
+          <header class="modal-header sm-modal-header">
+            <div class="modal-header-text">
+              <h2 id="pm-hole-title">打洞进度</h2>
+              <p class="sat-hole-phase pm-hole-phase">准备中…</p>
+            </div>
+            <div class="sm-header-actions">
+              <button type="button" class="modal-close pm-hole-close" aria-label="关闭">${ICONS.close}</button>
+            </div>
+          </header>
+          <div class="modal-body satellite-body">
+            <div class="sat-hole-steps">
+              <div class="sat-hole-step" data-step="target">1 · 目标端准备</div>
+              <div class="sat-hole-step" data-step="source">2 · 源端准备</div>
+              <div class="sat-hole-step" data-step="punch">3 · 打洞</div>
+              <div class="sat-hole-step" data-step="verify">4 · 验证</div>
+            </div>
+            <div class="sat-hole-dl sat-hole-dl-target">
+              <div class="sat-hole-dl-head"><strong class="pm-hole-target-title">目标端 cloudflared</strong><span class="sat-hole-dl-status">等待</span></div>
+              <div class="sat-hole-bar"><span></span></div>
+              <textarea class="sat-hole-cmd pm-hole-cmd-target" rows="3" spellcheck="false"></textarea>
+              <div class="sat-hole-dl-actions">
+                <button type="button" class="btn-primary pm-hole-dl-target">下载 cloudflared</button>
+                <button type="button" class="btn-secondary pm-hole-copy-target">复制命令</button>
+              </div>
+            </div>
+            <div class="sat-hole-dl sat-hole-dl-source">
+              <div class="sat-hole-dl-head"><strong class="pm-hole-source-title">源端 cloudflared</strong><span class="sat-hole-dl-status">等待</span></div>
+              <div class="sat-hole-bar"><span></span></div>
+              <textarea class="sat-hole-cmd pm-hole-cmd-source" rows="3" spellcheck="false"></textarea>
+              <div class="sat-hole-dl-actions">
+                <button type="button" class="btn-primary pm-hole-dl-source">下载 cloudflared</button>
+                <button type="button" class="btn-secondary pm-hole-copy-source">复制命令</button>
+              </div>
+            </div>
+            <pre class="sat-hole-logs pm-hole-logs"></pre>
+            <div class="sat-hole-success pm-hole-success" hidden>
+              <p>打洞已连通：<code class="pm-hole-hostname"></code></p>
+            </div>
+            <p class="sat-hole-error pm-hole-error" hidden></p>
+            <div class="modal-footer">
+              <button type="button" class="btn-secondary pm-hole-stop">停止打洞</button>
+            </div>
+          </div>
         </div>
       </div>
       <div class="sm-toast pm-toast" hidden></div>
@@ -131,7 +212,16 @@ export class PortMappingUi {
     this.targetSelect = root.querySelector('.pm-f-target')!;
     this.bindLabel = root.querySelector('.pm-bind-label')!;
     this.targetLabel = root.querySelector('.pm-target-label')!;
+    this.modeSelect = root.querySelector('.pm-f-mode')!;
     this.warnEl = root.querySelector('.pm-warn')!;
+    this.holeOverlay = root.querySelector('.pm-hole-overlay')!;
+    this.holePhaseEl = root.querySelector('.pm-hole-phase')!;
+    this.holeLogsEl = root.querySelector('.pm-hole-logs')!;
+    this.holeSuccessEl = root.querySelector('.pm-hole-success')!;
+    this.holeErrorEl = root.querySelector('.pm-hole-error')!;
+    this.holeHostnameEl = root.querySelector('.pm-hole-hostname')!;
+    this.holeTargetTitleEl = root.querySelector('.pm-hole-target-title')!;
+    this.holeSourceTitleEl = root.querySelector('.pm-hole-source-title')!;
 
     root.querySelector('.pm-close')?.addEventListener('click', () => this.close());
     root.querySelector('.pm-add')?.addEventListener('click', () => void this.openForm());
@@ -144,6 +234,27 @@ export class PortMappingUi {
     this.sourceSelect.addEventListener('change', () => this.syncLabels());
     this.targetSelect.addEventListener('change', () => this.syncLabels());
     root.querySelector('.pm-f-bind')?.addEventListener('change', () => this.syncLabels());
+    this.modeSelect.addEventListener('change', () => this.syncLabels());
+    root.querySelector('.pm-hole-close')?.addEventListener('click', () => this.closeHoleProgress());
+    bindBackdropDismiss(this.holeOverlay, () => this.closeHoleProgress());
+    root.querySelector<HTMLTextAreaElement>('.pm-hole-cmd-target')?.addEventListener('input', (ev) => {
+      this.holeTargetCmdEdited = (ev.currentTarget as HTMLTextAreaElement).value;
+    });
+    root.querySelector<HTMLTextAreaElement>('.pm-hole-cmd-source')?.addEventListener('input', (ev) => {
+      this.holeSourceCmdEdited = (ev.currentTarget as HTMLTextAreaElement).value;
+    });
+    for (const el of this.holeOverlay.querySelectorAll<HTMLElement>('.sat-hole-step')) {
+      el.addEventListener('click', () => {
+        const step = el.dataset.step as 'target' | 'source' | 'punch' | 'verify' | undefined;
+        if (step) this.viewHoleStep(step);
+      });
+    }
+    root.querySelector('.pm-hole-dl-target')?.addEventListener('click', () => void this.downloadHolePart('target'));
+    root.querySelector('.pm-hole-dl-source')?.addEventListener('click', () => void this.downloadHolePart('source'));
+    root.querySelector('.pm-hole-copy-target')?.addEventListener('click', () => void this.copyHoleCommand('target'));
+    root.querySelector('.pm-hole-copy-source')?.addEventListener('click', () => void this.copyHoleCommand('source'));
+    root.querySelector('.pm-hole-stop')?.addEventListener('click', () => void this.stopHoleMapping());
+    root.querySelector('.pm-hole-phase')?.addEventListener('click', () => {});
 
     bindBackdropDismiss(this.listOverlay, () => this.close());
     bindBackdropDismiss(this.formOverlay, () => this.closeForm());
@@ -160,6 +271,7 @@ export class PortMappingUi {
       if (action === 'edit') void this.openForm(mapping);
       else if (action === 'delete') void this.remove(mapping);
       else if (action === 'toggle') void this.toggle(mapping);
+      else if (action === 'hole') this.openHoleProgress(mapping);
     });
   }
 
@@ -174,6 +286,7 @@ export class PortMappingUi {
   close(): void {
     this.listOverlay.hidden = true;
     this.closeForm();
+    this.closeHoleProgress();
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -212,9 +325,21 @@ export class PortMappingUi {
     const route = `访问 → ${escapeHtml(source)}:${m.bind_port} → ${escapeHtml(target)}:${m.target_port}`;
     const endpoints = `源 ${escapeHtml(m.bind_addr)}:${m.bind_port} → 目标 ${escapeHtml(m.target_addr)}:${m.target_port}`;
     const chips: string[] = [];
+    chips.push(`<span class="sat-chip pm-mode-chip">${m.mode === 'cloudflared' ? '打洞' : '直接'}</span>`);
     if (!m.enabled) chips.push('<span class="sat-chip sat-chip-stop">已停用</span>');
     else if (m.orphan) chips.push('<span class="sat-chip sat-chip-err">设备已删除</span>');
-    else if (m.status === 'error') {
+    else if (m.mode === 'cloudflared') {
+      const h = m.hole;
+      if (h?.phase === 'error') {
+        chips.push(`<span class="sat-chip sat-chip-err" title="${escapeHtml(h.error ?? m.error ?? '')}">异常</span>`);
+      } else if (h?.phase === 'running') {
+        chips.push('<span class="sat-chip sat-chip-ok">运行中</span>');
+      } else if (h?.active) {
+        chips.push(`<span class="sat-chip sat-chip-wait">${h.step === 'punch' ? '打洞中' : h.step === 'verify' ? '验证中' : '准备中'}</span>`);
+      } else {
+        chips.push('<span class="sat-chip sat-chip-stop">待启动</span>');
+      }
+    } else if (m.status === 'error') {
       chips.push(
         `<span class="sat-chip sat-chip-err" title="${escapeHtml(m.error ?? '')}">异常</span>`,
       );
@@ -233,7 +358,7 @@ export class PortMappingUi {
     const errorLine = m.error
       ? `<div class="sat-map-dir pm-error" title="${escapeHtml(m.error)}">${escapeHtml(m.error)}</div>`
       : '';
-    const toggleLabel = m.enabled ? '停用' : '启用';
+    const toggleTitle = m.mode === 'cloudflared' ? (m.enabled ? '停止打洞' : '启动打洞') : (m.enabled ? '停用映射' : '启用映射');
     return `
       <div class="sat-map-row ${m.orphan ? 'sat-map-row-orphan' : ''}" data-id="${escapeHtml(m.id)}">
         <button type="button" class="btn-secondary sm-target-grip pm-drag" draggable="true" title="拖动排序" aria-label="拖动排序">${ICONS.grip}</button>
@@ -244,7 +369,8 @@ export class PortMappingUi {
           ${errorLine}
         </div>
         <div class="sat-map-btns">
-          ${m.orphan ? '' : `<button type="button" class="btn-secondary pm-toggle" data-action="toggle">${toggleLabel}</button>
+          ${m.orphan ? '' : `${m.mode === 'cloudflared' && m.enabled ? `<button type="button" class="btn-secondary sm-btn pm-hole-open" data-action="hole" title="查看打洞进度" aria-label="查看打洞进度">${ICONS.activity}</button>` : ''}
+          <button type="button" class="btn-secondary sm-btn pm-toggle" data-action="toggle" title="${toggleTitle}" aria-label="${toggleTitle}">${m.enabled ? ICONS.stop : ICONS.play}</button>
           <button type="button" class="btn-secondary sm-btn" data-action="edit" title="编辑" aria-label="编辑">${ICONS.edit}</button>`}
           <button type="button" class="btn-secondary sm-btn sm-btn-danger" data-action="delete" title="删除" aria-label="删除">${ICONS.trash}</button>
         </div>
@@ -353,6 +479,7 @@ export class PortMappingUi {
       (q('.pm-f-bindport') as HTMLInputElement).value = String(mapping.bind_port);
       (q('.pm-f-targetaddr') as HTMLInputElement).value = mapping.target_addr;
       (q('.pm-f-targetport') as HTMLInputElement).value = String(mapping.target_port);
+      this.modeSelect.value = mapping.mode;
       this.formTitle.textContent = '编辑端口映射';
       this.formSubmit.textContent = '保存修改';
     } else {
@@ -366,6 +493,7 @@ export class PortMappingUi {
       (q('.pm-f-bindport') as HTMLInputElement).value = '';
       (q('.pm-f-targetaddr') as HTMLInputElement).value = '127.0.0.1';
       (q('.pm-f-targetport') as HTMLInputElement).value = '';
+      this.modeSelect.value = 'direct';
       this.formTitle.textContent = '添加端口映射';
       this.formSubmit.textContent = '添加端口映射';
     }
@@ -416,6 +544,13 @@ export class PortMappingUi {
     if (bind === '0.0.0.0' || bind === '::') {
       warns.push('监听 0.0.0.0 会暴露到所有网卡，请确认防火墙和访问鉴权。');
     }
+    if (this.modeSelect.value === 'cloudflared') {
+      if (source.kind === 'local' && target.kind === 'local') {
+        warns.push('打洞模式至少需要一端是信标；本机到本机请用直接映射。');
+      } else if (source.kind === 'beacon' && target.kind === 'beacon' && source.satelliteId === target.satelliteId) {
+        warns.push('打洞模式的源和目标不能是同一台信标。');
+      }
+    }
     this.warnEl.textContent = warns.join('');
     this.warnEl.hidden = warns.length === 0;
   }
@@ -437,8 +572,10 @@ export class PortMappingUi {
       this.showToast('请填写监听端口和目标端口', true);
       return;
     }
+    const mode: MappingMode = this.modeSelect.value === 'cloudflared' ? 'cloudflared' : 'direct';
     const body: PortMappingInput = {
       name: (q('.pm-f-name') as HTMLInputElement).value,
+      mode,
       source,
       bind_addr: bindAddr,
       bind_port: bindPort,
@@ -482,11 +619,191 @@ export class PortMappingUi {
 
   private async toggle(mapping: PortMappingView): Promise<void> {
     try {
+      if (mapping.mode === 'cloudflared') {
+        if (mapping.enabled) {
+          await portMappingApi.toggle(mapping.id, false);
+          if (this.activeHoleId === mapping.id) this.closeHoleProgress();
+          this.showToast('打洞已停止');
+          await this.refresh();
+        } else {
+          await portMappingApi.toggle(mapping.id, true);
+          await this.refresh();
+          const updated = this.state?.mappings.find((x) => x.id === mapping.id) ?? mapping;
+          this.openHoleProgress(updated);
+        }
+        return;
+      }
       await portMappingApi.toggle(mapping.id, !mapping.enabled);
       this.showToast(mapping.enabled ? '映射已停用' : '映射已启用');
       await this.refresh();
     } catch (e) {
       this.showToast(e instanceof Error ? e.message : '操作失败', true);
+    }
+  }
+
+  private openHoleProgress(mapping: PortMappingView): void {
+    this.activeHoleId = mapping.id;
+    this.holeViewedStep = null;
+    this.holeTargetCmdEdited = null;
+    this.holeSourceCmdEdited = null;
+    this.holeTargetTitleEl.textContent = `目标端 cloudflared · ${mapping.target.name}`;
+    this.holeSourceTitleEl.textContent = `源端 cloudflared · ${mapping.source.name}`;
+    this.holeOverlay.hidden = false;
+    if (mapping.hole) this.renderHoleProgress(mapping.hole);
+    void this.refreshHoleProgress();
+    if (!this.holeTimer) {
+      this.holeTimer = setInterval(() => void this.refreshHoleProgress(), 500);
+    }
+  }
+
+  private closeHoleProgress(): void {
+    this.holeOverlay.hidden = true;
+    this.activeHoleId = null;
+    this.holeViewedStep = null;
+    this.holeTargetCmdEdited = null;
+    this.holeSourceCmdEdited = null;
+    if (this.holeTimer) {
+      clearInterval(this.holeTimer);
+      this.holeTimer = null;
+    }
+  }
+
+  private async refreshHoleProgress(): Promise<void> {
+    const id = this.activeHoleId;
+    if (!id) return;
+    try {
+      const res = await portMappingApi.hole(id);
+      if (this.activeHoleId === id) this.renderHoleProgress(res.hole);
+      const mapping = this.state?.mappings.find((m) => m.id === id);
+      if (mapping) mapping.hole = res.hole;
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private viewHoleStep(step: 'target' | 'source' | 'punch' | 'verify'): void {
+    const id = this.activeHoleId;
+    if (!id) return;
+    const hole = this.state?.mappings.find((m) => m.id === id)?.hole;
+    if (!hole) return;
+    const order = ['target', 'source', 'punch', 'verify'] as const;
+    const maxView = hole.step === 'done' ? 3 : Math.max(0, order.indexOf(hole.step));
+    if (order.indexOf(step) > maxView) return;
+    this.holeViewedStep = step;
+    this.renderHoleProgress(hole);
+  }
+
+  private updateDownloadView(prefix: string, dl: HoleDownloadView): void {
+    const root = this.holeOverlay;
+    const status = root.querySelector<HTMLElement>(`${prefix} .sat-hole-dl-status`);
+    const bar = root.querySelector<HTMLElement>(`${prefix} .sat-hole-bar span`);
+    const label =
+      dl.status === 'done' || dl.status === 'exists' ? '完成'
+        : dl.status === 'downloading' ? `${dl.percent.toFixed(1)}%`
+          : dl.status === 'error' ? '失败' : '等待';
+    if (status) {
+      status.textContent = dl.total > 0 ? `${label}（${formatBytes(dl.downloaded)} / ${formatBytes(dl.total)}）` : label;
+      status.classList.toggle('is-error', dl.status === 'error');
+    }
+    if (bar) bar.style.width = `${Math.max(0, Math.min(100, dl.percent))}%`;
+  }
+
+  private renderHoleProgress(hole: CloudflaredHoleView): void {
+    this.holePhaseEl.textContent = `${hole.phase === 'running' ? '运行中' : hole.phase === 'error' ? '失败' : hole.phase === 'stopped' ? '已停止' : '准备中'}${hole.error ? `：${hole.error}` : ''}`;
+    const order = ['target', 'source', 'punch', 'verify'] as const;
+    const stepIndex = hole.step === 'done' ? order.length : order.indexOf(hole.step);
+    const maxView = hole.step === 'done' ? 3 : Math.max(0, stepIndex);
+    let viewedIndex = this.holeViewedStep ? order.indexOf(this.holeViewedStep) : maxView;
+    if (viewedIndex < 0 || viewedIndex > maxView) {
+      viewedIndex = maxView;
+      this.holeViewedStep = null;
+    }
+    const viewedStep = order[viewedIndex];
+    for (const el of this.holeOverlay.querySelectorAll<HTMLElement>('.sat-hole-step')) {
+      const idx = order.indexOf(el.dataset.step as (typeof order)[number]);
+      el.classList.toggle('is-done', idx < stepIndex || hole.step === 'done');
+      el.classList.toggle('is-active', idx === stepIndex && hole.step !== 'done');
+      el.classList.toggle('is-error', idx === stepIndex && hole.phase === 'error');
+      el.classList.toggle('is-clickable', idx <= maxView);
+      el.classList.toggle('is-viewing', idx === viewedIndex);
+    }
+    const targetBlock = this.holeOverlay.querySelector<HTMLElement>('.sat-hole-dl-target');
+    const sourceBlock = this.holeOverlay.querySelector<HTMLElement>('.sat-hole-dl-source');
+    if (targetBlock) targetBlock.hidden = viewedStep !== 'target';
+    if (sourceBlock) sourceBlock.hidden = viewedStep !== 'source';
+    this.updateDownloadView('.sat-hole-dl-target', hole.target_download);
+    this.updateDownloadView('.sat-hole-dl-source', hole.source_download);
+    const targetCmd = this.holeOverlay.querySelector<HTMLTextAreaElement>('.pm-hole-cmd-target');
+    const sourceCmd = this.holeOverlay.querySelector<HTMLTextAreaElement>('.pm-hole-cmd-source');
+    if (targetCmd && this.holeTargetCmdEdited === null) targetCmd.value = hole.target_command;
+    if (sourceCmd && this.holeSourceCmdEdited === null) sourceCmd.value = hole.source_command;
+    const targetBtn = this.holeOverlay.querySelector<HTMLButtonElement>('.pm-hole-dl-target');
+    const sourceBtn = this.holeOverlay.querySelector<HTMLButtonElement>('.pm-hole-dl-source');
+    if (targetBtn) {
+      targetBtn.disabled = hole.target_ready || hole.phase === 'downloading' || hole.step !== 'target';
+      targetBtn.textContent = hole.target_ready ? '已安装' : hole.step === 'target' ? '下载 cloudflared' : '已完成';
+    }
+    if (sourceBtn) {
+      sourceBtn.disabled = hole.source_ready || hole.phase === 'downloading' || hole.step !== 'source';
+      sourceBtn.textContent = hole.source_ready ? '已安装' : hole.step === 'source' ? '下载 cloudflared' : '已完成';
+    }
+    this.holeLogsEl.hidden = viewedStep !== 'punch' && viewedStep !== 'verify';
+    this.holeLogsEl.textContent = hole.logs.join('\n');
+    this.holeLogsEl.scrollTop = this.holeLogsEl.scrollHeight;
+    this.holeHostnameEl.textContent = hole.hostname ?? '—';
+    this.holeSuccessEl.hidden = hole.phase !== 'running';
+    this.holeErrorEl.hidden = hole.phase !== 'error';
+    this.holeErrorEl.textContent = hole.error ?? '';
+  }
+
+  private async downloadHolePart(side: 'target' | 'source'): Promise<void> {
+    const id = this.activeHoleId;
+    if (!id) return;
+    try {
+      const mapping = this.state?.mappings.find((m) => m.id === id);
+      const command = side === 'target'
+        ? (this.holeTargetCmdEdited ?? mapping?.hole?.target_command ?? '')
+        : (this.holeSourceCmdEdited ?? mapping?.hole?.source_command ?? '');
+      const res = await portMappingApi.downloadHole(id, side, command);
+      this.renderHoleProgress(res.hole);
+      await portMappingApi.toggle(id, true);
+      await this.refresh();
+      await this.refreshHoleProgress();
+    } catch (e) {
+      this.showToast(e instanceof Error ? e.message : '安装失败', true);
+    }
+  }
+
+  private async copyHoleCommand(side: 'target' | 'source'): Promise<void> {
+    const command = this.holeOverlay.querySelector<HTMLTextAreaElement>(
+      side === 'target' ? '.pm-hole-cmd-target' : '.pm-hole-cmd-source',
+    )?.value ?? '';
+    if (!command) return;
+    try {
+      await navigator.clipboard.writeText(command);
+      this.showToast('安装命令已复制');
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = command;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      this.showToast('安装命令已复制');
+    }
+  }
+
+  private async stopHoleMapping(): Promise<void> {
+    const id = this.activeHoleId;
+    if (!id) return;
+    try {
+      await portMappingApi.toggle(id, false);
+      await portMappingApi.stopHole(id).catch(() => undefined);
+      this.closeHoleProgress();
+      await this.refresh();
+      this.showToast('打洞已停止');
+    } catch (e) {
+      this.showToast(e instanceof Error ? e.message : '停止失败', true);
     }
   }
 

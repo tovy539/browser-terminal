@@ -9,7 +9,7 @@ import {
   listBeaconHoles,
   speedBeaconHole,
   startBeaconHole,
-  stopBeaconHole,
+  stopBeaconHoleAsync,
   updateBeaconHole,
 } from './beacon-holes.js';
 
@@ -107,8 +107,8 @@ export function registerBeaconHoleRoutes(app: Express): void {
     res.json({ hole: result.hole });
   });
 
-  app.post('/api/beacon-holes/:id/stop', requireTerminalSession, (req, res) => {
-    if (!stopBeaconHole(String(req.params.id))) {
+  app.post('/api/beacon-holes/:id/stop', requireTerminalSession, async (req, res) => {
+    if (!(await stopBeaconHoleAsync(String(req.params.id)))) {
       res.status(404).json({ error: '打洞记录不存在' });
       return;
     }

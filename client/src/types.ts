@@ -49,6 +49,7 @@ export const TAB_ACTION_KEYS = [
   'process',
   'port-map',
   'satellite',
+  'remote',
 ] as const;
 export type TabActionKey = (typeof TAB_ACTION_KEYS)[number];
 export const DEFAULT_TAB_ACTION_ORDER: TabActionKey[] = [...TAB_ACTION_KEYS];

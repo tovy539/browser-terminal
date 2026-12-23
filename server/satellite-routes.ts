@@ -2,6 +2,7 @@ import type { Express } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildAnchorPackage, buildBeaconUpdatePackage } from './satellite-package.js';
+import { stopCloudflaredHolesForSatellite } from './cloudflared-holes.js';
 import { requireTerminalSession } from './auth-guard.js';
 import {
   createInvite,
@@ -144,8 +145,11 @@ export function registerSatelliteRoutes(app: Express): void {
   });
 
   // 解除某信标的 (id, token) 绑定：断开其连接，之后该信标用原令牌连接会被拒绝并自动退出
-  app.post('/api/satellite/satellites/:id/unbind', requireTerminalSession, (req, res) => {
-    const ok = unbindSatellite(String(req.params.id));
+  app.post('/api/satellite/satellites/:id/unbind', requireTerminalSession, async (req, res) => {
+    const id = String(req.params.id);
+    // 必须先停掉这台信标的打洞，否则解绑后 WS 断开，信标端 cloudflared 就没人能停了。
+    await stopCloudflaredHolesForSatellite(id);
+    const ok = unbindSatellite(id);
     if (!ok) {
       res.status(404).json({ error: '信标不存在（可能已解除）' });
       return;

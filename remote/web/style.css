@@ -1,0 +1,385 @@
+/* Copyright (c) 2026 Shenzhen Kaihong Digital Industry Development Co., Ltd.
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License. */
+
+:root {
+  --bg: #191b1f;
+  --stage-bg: #252526;
+  --panel: #2b2f38;
+  --panel-2: #23262d;
+  --line: #565e70;
+  --text: #ececec;
+  --dim: #9aa0ad;
+  --accent: #3a5482;
+  --accent-line: #6080b0;
+  --gold: #d6b260;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.5 "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+  overflow: hidden;
+}
+
+.hidden { display: none !important; }
+
+.screen { position: absolute; inset: 0; }
+
+/* ---------------------------------------------------------------- picker */
+
+#picker {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 6vh 16px;
+  overflow: auto;
+}
+
+.picker-box {
+  width: min(780px, 100%);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 22px 24px;
+}
+
+.picker-box h1 { margin: 0 0 6px; font-size: 22px; }
+.hint { color: var(--dim); margin: 0 0 16px; font-size: 14px; }
+.footer { color: #6f7684; margin: 16px 0 0; font-size: 13px; }
+
+.device-list { display: flex; flex-direction: column; gap: 8px; }
+
+.device {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  background: #24272f;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background .12s, border-color .12s;
+}
+.device:hover { background: #30353f; }
+
+.device .name { font-size: 17px; }
+.device .meta { color: var(--dim); font-size: 13px; margin-top: 2px; }
+.device .grow { flex: 1; min-width: 0; }
+.device .lock { color: var(--gold); flex: none; }
+.device .watching { color: #8fb08f; font-size: 13px; flex: none; }
+
+.empty { color: var(--dim); padding: 24px 4px; text-align: center; }
+
+/* Direct-session connect / disconnected screen. */
+#connect-screen {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--bg);
+}
+.connect-box {
+  width: min(520px, 100%);
+  text-align: center;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 28px 26px;
+}
+.connect-box h1 { margin: 0 0 10px; font-size: 24px; }
+.connect-box .hint { margin-bottom: 8px; }
+.connect-box .footer { margin-top: 0; word-break: break-all; }
+.connect-box .buttons { justify-content: center; margin-top: 18px; }
+
+/* ---------------------------------------------------------------- session */
+
+#session { background: var(--stage-bg); }
+
+#stage {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: var(--stage-bg);
+}
+#stage.display-fill #screen-canvas { width: 100%; height: 100%; }
+#stage.display-fit { display: block; overflow: auto; }
+#stage.display-fit #screen-canvas { display: block; }
+#stage.display-cover { overflow: hidden; }
+
+#screen-canvas {
+  /* Sized by JS to preserve the device aspect ratio; this only keeps it crisp. */
+  display: block;
+  image-rendering: auto;
+}
+
+#waiting {
+  position: absolute;
+  color: #8a90a0;
+  font-size: 15px;
+  pointer-events: none;
+}
+
+.toolbar {
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: rgba(28, 31, 37, .96);
+  border-bottom: 1px solid var(--line);
+  transform: translateY(-100%);
+  transition: transform .15s ease-out;
+  z-index: 30;
+  /* While slid out it must not intercept clicks meant for the remote desktop below it. */
+  pointer-events: none;
+}
+.toolbar.visible { transform: translateY(0); pointer-events: auto; }
+
+.tool-btn {
+  background: #343945;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px 12px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.tool-btn:hover { background: #414958; }
+/* The screenshot button is disabled until a frame has been drawn: before that the canvas is black
+   (clearScreen paints it), and saving a black png would be a misleading "screenshot". */
+.tool-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.tool-btn:disabled:hover { background: #343945; }
+.tool-btn.active { background: var(--accent); border-color: var(--accent-line); }
+
+/* Recording state is shown on the button itself: a red bar with a blinking dot, the way every
+   other recorder does it, and the label carries the elapsed time. */
+#btn-record.recording {
+  background: #7d2531;
+  border-color: #c25a6b;
+  color: #ffe9ec;
+}
+#btn-record.recording::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: #ff5566;
+  vertical-align: 1px;
+  animation: rec-blink 1.1s steps(1, end) infinite;
+}
+#btn-record.arming { background: #4a4326; border-color: #8d7c46; color: #f0e2b8; }
+
+@keyframes rec-blink { 0%, 50% { opacity: 1; } 50.01%, 100% { opacity: .15; } }
+
+.stats { color: var(--dim); font-size: 13px; margin-left: 8px; }
+.spacer { flex: 1; }
+.hint-small { color: #6f7684; font-size: 12px; }
+
+.clip-buffer {
+  position: absolute;
+  left: -9999px;
+  width: 10px;
+  height: 10px;
+}
+
+/* ---------------------------------------------------------------- overlays */
+
+.overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(12, 13, 16, .78);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+
+.panel {
+  width: min(460px, calc(100% - 32px));
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 22px 24px;
+}
+.panel h2 { margin: 0 0 6px; font-size: 20px; }
+.panel p { color: var(--dim); font-size: 14px; margin: 0 0 14px; }
+
+#password-input {
+  width: 100%;
+  padding: 9px 11px;
+  font-size: 15px;
+  color: var(--text);
+  background: #1c1e24;
+  border: 1px solid var(--accent-line);
+  border-radius: 6px;
+}
+#password-input:focus { outline: 2px solid var(--accent-line); }
+
+.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 14px 0 6px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.warn { color: #8a8f9c !important; font-size: 12px !important; margin: 0 0 16px !important; }
+
+.buttons { display: flex; gap: 10px; justify-content: flex-end; }
+.buttons button {
+  padding: 7px 18px;
+  font-size: 14px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: #343945;
+  color: var(--text);
+  cursor: pointer;
+}
+.buttons button.primary { background: var(--accent); border-color: var(--accent-line); }
+.buttons button:hover { filter: brightness(1.15); }
+
+.toast {
+  position: absolute;
+  left: 50%;
+  bottom: 28px;
+  transform: translateX(-50%);
+  background: rgba(40, 44, 52, .97);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 9px 16px;
+  font-size: 14px;
+  z-index: 60;
+}
+
+/* Screen-reader-only helper for the canvas. */
+.sr-only {
+  position: absolute; width: 1px; height: 1px;
+  overflow: hidden; clip: rect(0 0 0 0);
+}
+
+/* Link-style button used by the "switch to https" prompt. */
+.panel a.go {
+  display: inline-block;
+  margin-top: 4px;
+  padding: 9px 18px;
+  background: var(--accent);
+  border: 1px solid var(--accent-line);
+  border-radius: 6px;
+  color: #fff;
+  text-decoration: none;
+  font-size: 15px;
+  word-break: break-all;
+}
+.panel a.go:hover { filter: brightness(1.15); }
+
+/* ---------------------------------------------------------------- quality */
+
+.quality-panel { width: min(420px, calc(100% - 32px)); }
+.quality-panel .warn { margin-bottom: 14px !important; }
+
+.quality-grid {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  align-items: center;
+  gap: 9px 12px;
+  font-size: 14px;
+}
+.quality-grid label { color: var(--dim); }
+.quality-grid select,
+.quality-grid input[type="number"] {
+  width: 100%;
+  padding: 6px 8px;
+  font-size: 14px;
+  color: var(--text);
+  background: #1c1e24;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.quality-grid input[type="range"] { width: 100%; accent-color: var(--accent-line); }
+.quality-grid .slider-value { float: right; color: var(--text); font-variant-numeric: tabular-nums; }
+.quality-custom { align-items: center; gap: 8px; }
+.quality-custom:not(.hidden) { display: flex; }
+.quality-grid .quality-custom input[type="number"] { width: auto; flex: 1; min-width: 0; }
+.quality-buttons { margin-top: 18px; }
+
+/* floating controls */
+.remote-fab {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  width: 68px;
+  height: 68px;
+  border-radius: 50%;
+  border: 1px solid var(--accent-line);
+  background: rgba(42, 52, 70, .94);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  z-index: 45;
+  cursor: move;
+  touch-action: none;
+  user-select: none;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, .35);
+  padding: 0;
+}
+.remote-fab:hover { background: #3a4d6a; }
+.remote-fab span { font-size: 10px; line-height: 1.25; white-space: nowrap; }
+#fab-fps { font-size: 12px; font-weight: 600; }
+#fab-latency { color: #b9c7dc; }
+
+.remote-settings-panel { width: min(420px, calc(100% - 32px)); }
+.remote-settings-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 14px 0 16px;
+}
+.remote-settings-actions .tool-btn { width: 100%; padding: 7px 6px; }
+.remote-settings-panel .stats { display: block; margin: 16px 0 0; }
+
+.remote-settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.remote-settings-head h2 { margin: 0; }
+.remote-settings-close {
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  border: 1px solid #3a3f4b;
+  background: #2a2e37;
+  color: #aeb5c4;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+.remote-settings-close:hover { background: #414958; color: #fff; }

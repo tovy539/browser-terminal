@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<!--
+  Copyright (c) 2026 Shenzhen Kaihong Digital Industry Development Co., Ltd.
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>远程控制</title>
+<script>
+  // Assets and the WebSocket are relative to this page, so the front end works under any
+  // reverse-proxy path such as /svc/remote/. A directory mounted without its trailing slash would
+  // resolve them one level too high; redirect to /svc/remote/ before the first asset request.
+  (function () {
+    var path = location.pathname;
+    if (!path.endsWith("/") && path.split("/").pop().indexOf(".") === -1) {
+      location.replace(path + "/" + location.search + location.hash);
+    }
+  })();
+</script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="unsupported" class="overlay hidden">
+  <div class="panel">
+    <h2 id="unsupported-title">浏览器不支持</h2>
+    <p id="unsupported-why"></p>
+    <p id="unsupported-action" class="hidden">
+      <a id="unsupported-https" class="go" href="#">改用 https 打开</a>
+    </p>
+  </div>
+</div>
+
+<!-- initial auto-connect / disconnected state for a direct session relay -->
+<div id="connect-screen" class="screen">
+  <div class="connect-box">
+    <h1>远程控制</h1>
+    <p id="connect-hint" class="hint">正在连接设备…</p>
+    <p id="connect-target" class="footer"></p>
+    <div class="buttons">
+      <button id="btn-reconnect" class="primary hidden">重新连接</button>
+    </div>
+  </div>
+</div>
+
+<!-- legacy registration relay only: direct session relays skip this list -->
+<div id="picker" class="screen hidden">
+  <div class="picker-box">
+    <h1>选择要连接的设备</h1>
+    <p id="picker-hint" class="hint">正在获取设备列表…</p>
+    <div id="device-list" class="device-list"></div>
+    <p class="footer">点击设备连接 · 按 Esc 退出全屏</p>
+  </div>
+</div>
+
+<!-- session -->
+<div id="session" class="screen hidden">
+  <div id="stage">
+    <canvas id="screen-canvas" tabindex="0"></canvas>
+    <div id="waiting">等待画面…</div>
+  </div>
+  <button id="remote-fab" class="remote-fab hidden" title="拖动调整位置；点击打开设置" aria-label="远程控制设置">
+    <span id="fab-fps">0fps</span>
+    <span id="fab-latency">--</span>
+  </button>
+  <div id="settings-overlay" class="overlay hidden">
+    <div class="panel remote-settings-panel">
+      <div class="remote-settings-head">
+        <h2>远程控制</h2>
+        <button id="settings-close" class="remote-settings-close" type="button" title="关闭" aria-label="关闭设置">×</button>
+      </div>
+      <div class="remote-settings-actions">
+        <button id="btn-back" class="tool-btn">← 返回列表</button>
+        <button id="btn-fullscreen" class="tool-btn">全屏</button>
+        <button id="btn-clip-send" class="tool-btn">发送剪贴板</button>
+        <button id="btn-audio" class="tool-btn hidden">静音</button>
+        <button id="btn-record" class="tool-btn" title="把远程画面和声音录成 mp4">录屏</button>
+        <button id="btn-shot" class="tool-btn" title="把当前画面按原始分辨率存成 png" disabled>截屏</button>
+      </div>
+      <div class="quality-grid remote-quality-grid">
+        <label for="display-mode">显示方式</label>
+        <select id="display-mode">
+          <option value="cover">等比平铺</option>
+          <option value="fill">拉伸平铺</option>
+          <option value="fit">等比（原始大小）</option>
+        </select>
+
+        <label for="quality-color">颜色</label>
+        <select id="quality-color">
+          <option value="0">全彩</option>
+          <option value="1">灰度</option>
+          <option value="2" selected>低色彩</option>
+        </select>
+
+        <label for="quality-fps">帧率</label>
+        <select id="quality-fps">
+          <option value="5" selected>5 fps</option>
+          <option value="10">10 fps</option>
+          <option value="15">15 fps</option>
+          <option value="20">20 fps</option>
+          <option value="30">30 fps</option>
+        </select>
+
+        <label for="quality-bitrate">码率（kbps）</label>
+        <input id="quality-bitrate" type="number" min="96" max="100000" step="1" value="96">
+      </div>
+      <div class="buttons quality-buttons">
+        <button id="quality-apply" class="primary">应用</button>
+      </div>
+      <p id="stats" class="stats"></p>
+    </div>
+  </div>
+  <textarea id="clip-buffer" class="clip-buffer" placeholder="此处粘贴/输入要发送到设备的文本"></textarea>
+</div>
+
+<!-- password -->
+<div id="password-modal" class="overlay hidden">
+  <div class="panel">
+    <h2>需要密码</h2>
+    <p id="password-who"></p>
+    <input id="password-input" type="password" autocomplete="current-password" placeholder="请输入密码">
+    <label class="checkbox">
+      <input id="password-remember" type="checkbox">
+      保存密码到本地，下次直接使用
+    </label>
+    <p class="warn">密码保存在浏览器本地存储里，仅供免去重复输入，不是安全保管。</p>
+    <div class="buttons">
+      <button id="password-ok" class="primary">连接</button>
+      <button id="password-cancel">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- recording finished: saving is an explicit choice, so a take that was started by accident (or
+     one that is too short to be useful) can be thrown away instead of landing in ~/Downloads -->
+<div id="save-modal" class="overlay hidden">
+  <div class="panel">
+    <h2>录屏结束</h2>
+    <p id="save-summary"></p>
+    <div class="buttons">
+      <button id="save-ok" class="primary">下载保存</button>
+      <button id="save-cancel">取消（不保存）</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="sha256.js"></script>
+<!-- mp4.js and recorder.js hold the recording path; app.js uses them, so they come first. -->
+<script src="mp4.js"></script>
+<script src="recorder.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

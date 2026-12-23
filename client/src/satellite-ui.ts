@@ -220,7 +220,7 @@ export class SatelliteUi {
               <p class="sat-speed-stat">点上面的按钮开始测速，最长 60 秒；也可点「停止测速」提前结束。</p>
               <p class="sat-speed-stat sat-lat-stat">测一下到信标的往返延迟（ping 6 次取平均）。</p>
             </section>
-            <section class="sat-block">
+            <section class="sat-block" hidden>
               <div class="sat-block-head">
                 <h3>打洞</h3>
                 <button type="button" class="btn-add-ssh sat-hole-open">+添加打洞</button>
@@ -1122,28 +1122,7 @@ export class SatelliteUi {
   }
 
   private async refreshHoles(): Promise<void> {
-    const sat = this.current;
-    if (!sat) return;
-    const id = sat.id;
-    try {
-      const res = await beaconHoleApi.list(id);
-      if (this.current?.id !== id) return;
-      this.holes = res.holes;
-      const fp = JSON.stringify(res.holes);
-      if (fp !== this.lastHolesFp) {
-        this.lastHolesFp = fp;
-        this.renderHoleLists();
-      }
-      if (this.activeHoleId) {
-        const active = res.holes.find((h) => h.id === this.activeHoleId);
-        if (active) {
-          this.activeHole = active;
-          this.renderHoleProgress(active);
-        }
-      }
-    } catch {
-      /* 保持旧列表，避免轮询失败时闪空 */
-    }
+    // 打洞已合并到端口映射，旧信标界面不再请求打洞接口。
   }
 
   private holeSummary(h: BeaconHole): string {

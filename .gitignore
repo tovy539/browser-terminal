@@ -35,3 +35,9 @@ id_ed25519*
 satellite/build/
 satellite/dist/
 satellite/third_party/
+# 远控构建产物与运行时二进制
+remote/cxx/build/
+remote/cxx/dist/
+bin/remote-agent-*
+bin/remote-relay
+bin/cloudflared

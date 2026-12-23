@@ -313,6 +313,8 @@ export function registerProxyRoutes(app: Express, server: Server): void {
   });
 
   server.on('upgrade', (req, socket, head) => {
+    // /svc/remote 已由远控会话代理处理，不能再落到普通反代升级流程里销毁 socket。
+    if ((req as unknown as { __btProxyHandled?: boolean }).__btProxyHandled) return;
     const url = req.url ?? '';
     if (!url.startsWith('/svc/')) return;
     const raw = url.slice('/svc/'.length);

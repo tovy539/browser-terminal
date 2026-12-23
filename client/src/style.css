@@ -5682,3 +5682,112 @@ select.form-input {
 .sat-hole-access-prefix {
   color: var(--theme-text-subtle);
 }
+
+/* 端口映射：连接方式标签保持中性色，图标启动按钮 */
+.pm-mode-chip {
+  background: var(--theme-ui-control);
+  border: 1px solid var(--theme-ui-border-subtle);
+  color: var(--theme-text-muted);
+}
+
+.pm-toggle svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
+
+.pm-hole-open svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
+
+/* 远程控制 */
+.remote-overlay { z-index: 1008; }
+.remote-dialog { width: min(720px, 96vw); }
+.remote-config-overlay { z-index: 1014; }
+.remote-config-dialog { width: min(460px, 96vw); }
+.remote-targets {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 10px;
+}
+.remote-target {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 12px;
+  border: 1px solid var(--theme-ui-border-subtle);
+  border-radius: 9px;
+  background: var(--theme-ui-panel);
+  color: var(--theme-text);
+  cursor: pointer;
+  text-align: left;
+}
+.remote-target:hover:not(:disabled) { border-color: var(--theme-accent); }
+.remote-target:disabled { opacity: 0.45; cursor: not-allowed; }
+.remote-target-name { font-size: 13px; font-weight: 600; }
+.remote-target-meta { font-size: 11px; color: var(--theme-text-subtle); }
+.remote-sessions { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
+.remote-section-title { margin: 0; font-size: 13px; }
+.remote-session {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--theme-ui-border-subtle);
+  border-radius: 8px;
+  font-size: 12px;
+}
+.remote-session-status { color: var(--theme-text-subtle); margin-left: auto; }
+.remote-toast { z-index: 1300; }
+
+.remote-presets {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.remote-preset { padding: 7px 10px; }
+.remote-preset.is-active { border-color: var(--theme-accent); color: var(--theme-accent); }
+
+.remote-progress-overlay { z-index: 1020; }
+.remote-progress-dialog { width: min(560px, 96vw); }
+.remote-progress-phase { margin: 0 0 8px; font-size: 13px; color: var(--theme-text); }
+.remote-progress-logs {
+  margin: 0 0 10px;
+  padding: 8px;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: #111318;
+  border: 1px solid var(--theme-ui-border-subtle);
+  border-radius: 6px;
+  color: var(--theme-text-subtle);
+  font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.remote-progress-logs:empty { display: none; }
+
+.remote-hole-overlay { z-index: 1020; }
+.remote-hole-dialog { width: min(860px, 96vw); height: min(64vh, 560px); }
+.remote-hole-steps { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.remote-hole-steps .sat-hole-step { white-space: normal; }
+.remote-hole-dialog .sat-hole-dl[hidden] { display: none; }
+
+.remote-direct-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.remote-direct-steps .remote-direct-step { white-space: normal; }
+.remote-direct-steps.hidden { display: none !important; }
+.remote-hole-steps.hidden { display: none !important; }
+.remote-direct-steps { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+.remote-session-access {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--theme-text-subtle);
+  white-space: nowrap;
+}
+.remote-session-access input { margin: 0; }

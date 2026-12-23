@@ -34,6 +34,7 @@ import { PortMappingUi } from './port-mapping-ui';
 import { ProcessUi } from './process-ui';
 import { BrowserLauncher, TAB_ICON_BROWSER } from './browser-launcher';
 import { FileTransferUi } from './file-transfer-ui';
+import { RemoteControlUi } from './remote-control-ui';
 import {
   clampScrollbackLines,
   MAX_TERMINAL_SCROLLBACK_LINES,
@@ -83,6 +84,8 @@ const TAB_ICON_PORTMAP = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill=
 
 const TAB_ICON_PROCESS = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 12 7 12 9.5 5.5 13.5 18.5 16 12 21 12"/></svg>`;
 
+const TAB_ICON_REMOTE = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="1.5"/><path d="M8 21h8"/><path d="M12 17v4"/><path d="M9 11l2 2 4-4"/></svg>`;
+
 const TAB_ICON_LOGOUT = `<svg class="tab-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>`;
 
 const TAB_ACTION_META: Record<TabActionKey, { name: string; icon: string }> = {
@@ -94,6 +97,7 @@ const TAB_ACTION_META: Record<TabActionKey, { name: string; icon: string }> = {
   process: { name: '进程管理器', icon: TAB_ICON_PROCESS },
   'port-map': { name: '端口映射', icon: TAB_ICON_PORTMAP },
   satellite: { name: '信标', icon: TAB_ICON_BEACON },
+  remote: { name: '远程控制', icon: TAB_ICON_REMOTE },
 };
 
 function appStateFingerprint(state: AppState): string {
@@ -231,6 +235,7 @@ export class App {
   private portMappingUi: PortMappingUi;
   private browserLauncher: BrowserLauncher;
   private fileTransferUi: FileTransferUi;
+  private remoteControlUi: RemoteControlUi;
   private ftBusyTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(root: HTMLElement) {
@@ -249,6 +254,7 @@ export class App {
             <button type="button" class="tab-action-btn process-btn" data-action="process" draggable="true" title="进程管理器" aria-label="进程管理器">${TAB_ICON_PROCESS}</button>
             <button type="button" class="tab-action-btn port-map-btn" data-action="port-map" draggable="true" title="端口映射" aria-label="端口映射">${TAB_ICON_PORTMAP}</button>
             <button type="button" class="tab-action-btn satellite-btn" data-action="satellite" draggable="true" title="信标" aria-label="信标">${TAB_ICON_BEACON}</button>
+            <button type="button" class="tab-action-btn remote-btn" data-action="remote" draggable="true" title="远程控制" aria-label="远程控制">${TAB_ICON_REMOTE}</button>
             <button type="button" class="tab-action-btn settings-open-btn" title="设置" aria-label="设置">⚙</button>
             <button type="button" class="tab-action-btn logout-btn" title="退出登录" aria-label="退出登录">${TAB_ICON_LOGOUT}</button>
           </div>
@@ -608,6 +614,7 @@ export class App {
     this.portMappingUi = new PortMappingUi(this.root);
     this.browserLauncher = new BrowserLauncher(this.root);
     this.fileTransferUi = new FileTransferUi(this.root);
+    this.remoteControlUi = new RemoteControlUi(this.root);
     this.root.querySelector('.proxy-btn')?.addEventListener('click', () => {
       this.proxyUi.open();
     });
@@ -625,6 +632,9 @@ export class App {
     });
     this.root.querySelector('.port-map-btn')?.addEventListener('click', () => {
       this.portMappingUi.open();
+    });
+    this.root.querySelector('.remote-btn')?.addEventListener('click', () => {
+      this.remoteControlUi.open();
     });
     this.root.querySelector('.ft-btn')?.addEventListener('click', () => {
       this.fileTransferUi.open();
@@ -2143,6 +2153,9 @@ export class App {
         break;
       case 'satellite':
         this.satelliteUi.open();
+        break;
+      case 'remote':
+        this.remoteControlUi.open();
         break;
     }
   }

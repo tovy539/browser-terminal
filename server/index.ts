@@ -66,11 +66,11 @@ import {
 } from './headless-browser.js';
 import { registerCodeServerRoutes } from './code-server-routes.js';
 import { registerProxyRoutes } from './proxy-routes.js';
+import { registerRemoteControlRoutes } from './remote-control.js';
 import { registerCronRoutes } from './cron-routes.js';
 import { registerProcessRoutes } from './process-routes.js';
 import { registerBrowserRoutes } from './browser-routes.js';
 import { registerSatelliteRoutes } from './satellite-routes.js';
-import { registerBeaconHoleRoutes } from './beacon-hole-routes.js';
 import { registerPortMappingRoutes } from './port-mapping-routes.js';
 import { handleAgentUpgrade, registerAgentRoutes } from './agent-routes.js';
 import { addViewer, handleSatelliteUpgrade } from './satellite.js';
@@ -272,7 +272,6 @@ registerCronRoutes(app);
 registerProcessRoutes(app);
 registerBrowserRoutes(app);
 registerSatelliteRoutes(app);
-registerBeaconHoleRoutes(app);
 registerPortMappingRoutes(app);
 initPortMappings();
 registerVideoRoutes(app);
@@ -286,6 +285,7 @@ const httpServer: Server = httpsEnabled
   : createHttpServer(app);
 
 registerCodeServerRoutes(app, httpServer);
+registerRemoteControlRoutes(app, httpServer);
 registerProxyRoutes(app, httpServer);
 
 // 本机窗口里的 cs 命令通过这个地址访问服务端（走 127.0.0.1，不经 nginx）

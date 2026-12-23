@@ -111,6 +111,8 @@ interface Runtime {
   beaconDownload: DownloadView;
   speed: HoleSpeed | null;
   shell: ShellStreamHandle | null;
+  /** 信标端这条打洞专用的 cloudflared PID（启动脚本回传） */
+  beaconPid: number | null;
   access: ChildProcess | null;
   serverTunnel: ChildProcess | null;
   abort: AbortController | null;
@@ -176,6 +178,19 @@ function saveHoles(): void {
   }
 }
 
+/** 信标被删除/重装后 ID 会变，旧打洞记录无法再启动，也会继续占用本地端口；访问列表/创建时顺手清理。 */
+function pruneOrphanHoles(): void {
+  const valid = new Set(listSatellites().map((s) => s.id));
+  const stale = holes.filter((h) => !valid.has(h.satelliteId));
+  if (stale.length === 0) return;
+  for (const h of stale) {
+    try { stopBeaconHole(h.id); } catch { /* ignore */ }
+    runtimes.delete(h.id);
+  }
+  holes = holes.filter((h) => valid.has(h.satelliteId));
+  saveHoles();
+}
+
 function newId(): string {
   return `hole-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -206,6 +221,7 @@ function runtimeFor(record: BeaconHoleRecord): Runtime {
       beaconDownload: emptyDownload('', ''),
       speed: null,
       shell: null,
+      beaconPid: null,
       access: null,
       serverTunnel: null,
       abort: null,
@@ -259,6 +275,7 @@ function viewOf(record: BeaconHoleRecord): BeaconHoleView {
 }
 
 export function listBeaconHoles(satelliteId?: string): BeaconHoleView[] {
+  pruneOrphanHoles();
   return holes
     .filter((h) => !satelliteId || h.satelliteId === satelliteId)
     .map(viewOf);
@@ -278,6 +295,7 @@ export function createBeaconHole(input: {
   targetPort: unknown;
   name?: string;
 }): { ok: boolean; error?: string; hole?: BeaconHoleView } {
+  pruneOrphanHoles();
   const sat = satInfo(input.satelliteId);
   if (!sat) return { ok: false, error: '信标不存在' };
   const direction: HoleDirection =
@@ -299,12 +317,17 @@ export function createBeaconHole(input: {
   if (targetAddr === '0.0.0.0') {
     return { ok: false, error: '目标地址不能是 0.0.0.0，请填 127.0.0.1 或目标机器 IP' };
   }
-  const conflict = holes.some((h) => {
+  const conflict = holes.find((h) => {
     if (h.direction !== direction) return false;
     if (direction === 'beacon-to-local' && h.satelliteId !== input.satelliteId) return false;
     return h.bindAddr === bindAddr && h.bindPort === bindPort;
   });
-  if (conflict) return { ok: false, error: '该访问方向的监听地址/端口已经有打洞记录' };
+  if (conflict) {
+    return {
+      ok: false,
+      error: `该访问方向的监听地址/端口已经有打洞记录（${conflict.name}）`,
+    };
+  }
   const record: BeaconHoleRecord = {
     id: newId(),
     satelliteId: input.satelliteId,
@@ -391,38 +414,79 @@ export function deleteBeaconHole(id: string): boolean {
   return true;
 }
 
-export function stopBeaconHole(id: string): boolean {
+function terminateChild(child: ChildProcess | null): void {
+  if (!child) return;
+  try { child.kill('SIGTERM'); } catch { /* ignore */ }
+  const timer = setTimeout(() => {
+    if (child.exitCode === null) {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+  }, 1500);
+  timer.unref?.();
+}
+
+/** 用新的信标 shell 精确杀掉这条打洞的 cloudflared PID；不会碰其它 cloudflared。 */
+async function killBeaconHolePid(satelliteId: string, pid: number, holeId: string): Promise<void> {
+  const sat = satInfo(satelliteId);
+  if (!sat?.connected || !Number.isInteger(pid) || pid <= 0) return;
+  let shell: ShellStreamHandle;
+  try {
+    shell = openShellStream(satelliteId, 100, 30, `hole-stop-${holeId}`);
+  } catch {
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    let text = '';
+    let settled = false;
+    const done = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { shell.close(); } catch { /* ignore */ }
+      resolve();
+    };
+    const timer = setTimeout(done, 4000);
+    shell.onData((chunk) => {
+      text += chunk.toString('utf8');
+      if (text.includes('__BT_HOLE_KILLED__')) done();
+    });
+    shell.onError(done);
+    shell.onExit(done);
+    if (sat.os === 'windows') {
+      const ps = `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue
+if ($p -and $p.ProcessName -like 'cloudflared*') { Stop-Process -Id ${pid} -Force }
+Write-Output "__BT_HOLE_KILLED__"`;
+      const enc = Buffer.from(ps, 'utf16le').toString('base64');
+      shell.write(Buffer.from(`powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${enc}\r\n`, 'utf8'));
+    } else {
+      const cmd =
+        `P=${pid}; if [ -r "/proc/$P/environ" ] && grep -qa 'BT_HOLE_ID=${holeId}' "/proc/$P/environ" 2>/dev/null; then ` +
+        `kill "$P" 2>/dev/null; sleep 1; kill -9 "$P" 2>/dev/null; fi; ` +
+        `rm -f "$HOME/.cache/beacon-cloudflared/hole-${holeId}.pid" 2>/dev/null; echo "__BT_HOLE_KILLED__"`;
+      shell.write(Buffer.from(cmd + '\n', 'utf8'));
+    }
+  });
+}
+
+function beginStopHole(id: string): { pid: number | null; satelliteId: string } | null {
   const record = holes.find((h) => h.id === id);
   const rt = record ? runtimes.get(id) : null;
-  if (!record || !rt) return false;
+  if (!record || !rt) return null;
+  const pid = rt.beaconPid;
+  rt.beaconPid = null;
   rt.stopped = true;
   rt.phase = 'stopped';
   rt.abort?.abort();
   rt.abort = null;
   if (rt.shell) {
-    try {
-      rt.shell.close();
-    } catch {
-      /* ignore */
-    }
+    try { rt.shell.write(Buffer.from('\x03')); } catch { /* ignore */ }
+    try { rt.shell.close(); } catch { /* ignore */ }
     rt.shell = null;
   }
-  if (rt.access) {
-    try {
-      rt.access.kill('SIGTERM');
-    } catch {
-      /* ignore */
-    }
-    rt.access = null;
-  }
-  if (rt.serverTunnel) {
-    try {
-      rt.serverTunnel.kill('SIGTERM');
-    } catch {
-      /* ignore */
-    }
-    rt.serverTunnel = null;
-  }
+  terminateChild(rt.access);
+  terminateChild(rt.serverTunnel);
+  rt.access = null;
+  rt.serverTunnel = null;
   rt.phase = 'stopped';
   rt.error = null;
   rt.hostname = null;
@@ -430,8 +494,32 @@ export function stopBeaconHole(id: string): boolean {
   rt.serverDownload = emptyDownload('', '');
   rt.beaconDownload = emptyDownload('', '');
   rt.startPromise = null;
+  return { pid, satelliteId: record.satelliteId };
+}
+
+export function stopBeaconHole(id: string): boolean {
+  const info = beginStopHole(id);
+  if (!info) return false;
+  if (info.pid) void killBeaconHolePid(info.satelliteId, info.pid, id);
   return true;
 }
+
+/** 停止并等待信标端 PID 清理完成；用于停止按钮和解绑前。 */
+export async function stopBeaconHoleAsync(id: string): Promise<boolean> {
+  const info = beginStopHole(id);
+  if (!info) return false;
+  if (info.pid) await killBeaconHolePid(info.satelliteId, info.pid, id);
+  return true;
+}
+
+/** 解绑信标前调用：先停掉它所有打洞，再允许断开 WS。 */
+export async function stopBeaconHolesForSatellite(satelliteId: string): Promise<number> {
+  const ids = holes.filter((h) => h.satelliteId === satelliteId).map((h) => h.id);
+  await Promise.all(ids.map((id) => stopBeaconHoleAsync(id)));
+  if (ids.length > 0) await new Promise((r) => setTimeout(r, 300));
+  return ids.length;
+}
+
 
 function serverAsset(): { asset: string; exe: string } | null {
   const platform = process.platform === 'win32' ? 'windows' : process.platform === 'linux' ? 'linux' : '';
@@ -647,9 +735,17 @@ function beaconPowerShellScript(
   const url = `${DOWNLOAD_BASE}/${asset}`;
   const roleCmd =
     role === 'tunnel'
-      ? `& $dest tunnel --protocol http2 --no-autoupdate --url "tcp://${record.targetAddr}:${record.targetPort}"`
+      ? `$argv = @('tunnel','--protocol','http2','--no-autoupdate','--url','tcp://${record.targetAddr}:${record.targetPort}')
+$p = Start-Process -FilePath $dest -ArgumentList $argv -NoNewWindow -PassThru
+Set-Content -Path "$env:TEMP\bt-hole-${record.id}.pid" -Value $p.Id
+Write-Output "__BT_HOLE_PID__ $($p.Id)"
+Wait-Process -Id $p.Id`
       : role === 'access'
-        ? `& $dest access tcp --hostname "${hostname}" "${record.bindAddr}:${record.bindPort}"`
+        ? `$argv = @('access','tcp','--hostname','${hostname}','${record.bindAddr}:${record.bindPort}')
+$p = Start-Process -FilePath $dest -ArgumentList $argv -NoNewWindow -PassThru
+Set-Content -Path "$env:TEMP\bt-hole-${record.id}.pid" -Value $p.Id
+Write-Output "__BT_HOLE_PID__ $($p.Id)"
+Wait-Process -Id $p.Id`
         : `exit 0`;
   return `$ErrorActionPreference = 'Continue'
 $bt = Get-Command bt_agent.exe -ErrorAction SilentlyContinue
@@ -883,6 +979,11 @@ async function runStart(rt: Runtime): Promise<void> {
       if (beaconText.includes('__BT_HOLE_ROLE_START__')) {
         roleResolve?.();
       }
+      const pidMatch = beaconText.match(/__BT_HOLE_PID__[ \t]+(\d+)/);
+      if (pidMatch && rt.beaconPid === null) {
+        rt.beaconPid = Number(pidMatch[1]);
+        addLog(rt, `信标 cloudflared PID：${rt.beaconPid}`);
+      }
     });
     shell.onError((message) => {
       addLog(rt, `信标 shell 错误：${message}`);
@@ -926,10 +1027,16 @@ async function runStart(rt: Runtime): Promise<void> {
         Buffer.from(`powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${encoded}\r\n`, 'utf8'),
       );
     } else {
-      const roleCommand =
+      const roleArgs =
         role === 'tunnel'
-          ? `exec "$DEST" tunnel --protocol http2 --no-autoupdate --url "tcp://${record.targetAddr}:${record.targetPort}" 2>&1`
-          : `exec "$DEST" access tcp --hostname "${hostname}" "${record.bindAddr}:${record.bindPort}" 2>&1`;
+          ? `tunnel --protocol http2 --no-autoupdate --url "tcp://${record.targetAddr}:${record.targetPort}"`
+          : `access tcp --hostname "${hostname}" "${record.bindAddr}:${record.bindPort}"`;
+      const roleCommand =
+        `BT_HOLE_ID='${record.id}' "$DEST" ${roleArgs} 2>&1 &\n` +
+        `CPID=$!\n` +
+        `echo "$CPID" > "$HOME/.cache/beacon-cloudflared/hole-${record.id}.pid"\n` +
+        `M='__BT_HOLE_'; echo "\${M}PID__ $CPID"\n` +
+        `wait "$CPID"`;
       // 关掉 PTY 回显，避免脚本源码混进日志；标记本身也做了变量拆分兜底。
       shell.write(Buffer.from('stty -echo 2>/dev/null\n', 'utf8'));
       setTimeout(() => {

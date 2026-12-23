@@ -766,6 +766,11 @@ bool acquireInstanceLock(const Config& cfg, InstanceLock& lock, std::string& err
     err = "已经有另一个 beacon 在运行（同一份配置：" + path + "），请先关掉它";
     return false;
   }
+  // Do not leak the lock fd into shell/agent/cloudflared children. If they inherit it,
+  // flock() keeps the lock held after beacon exits and the next start falsely reports
+  // "another beacon is running" while there is no beacon process at all.
+  const int flags = ::fcntl(fd, F_GETFD);
+  if (flags >= 0) ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
   lock.fd = fd;
   lock.acquired = true;
   return true;
@@ -2246,8 +2251,11 @@ void restartBeacon(Config& cfg, const std::string& exePath) {
   args.push_back(cfg.configFile);
   if (!g_daemonLogPath.empty()) args.push_back("--daemon-child");
   if (anchorDebug()) args.push_back("--debug");
-  // exec 会保留 fd，实例锁继续有效；把 fd 号告诉新程序，避免它重新 flock 时和自己冲突
+  // exec 会保留 fd，实例锁继续有效；把 fd 号告诉新程序，避免它重新 flock 时和自己冲突。
+  // Instance-lock fd is close-on-exec for normal children, but the restart must keep it.
   if (g_instanceLockFd >= 0) {
+    const int lf = ::fcntl(g_instanceLockFd, F_GETFD);
+    if (lf >= 0) ::fcntl(g_instanceLockFd, F_SETFD, lf & ~FD_CLOEXEC);
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%d", g_instanceLockFd);
     ::setenv("BEACON_LOCK_FD", buf, 1);

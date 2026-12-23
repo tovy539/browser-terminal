@@ -1,4 +1,5 @@
 export type DeviceKind = 'local' | 'beacon';
+export type MappingMode = 'direct' | 'cloudflared';
 
 export interface DeviceRef {
   kind: DeviceKind;
@@ -13,9 +14,38 @@ export interface DeviceView {
   online: boolean;
 }
 
+export interface HoleDownloadView {
+  url: string;
+  dest: string;
+  status: 'pending' | 'downloading' | 'done' | 'exists' | 'error';
+  downloaded: number;
+  total: number;
+  percent: number;
+  error: string | null;
+}
+
+export interface CloudflaredHoleView {
+  mapping_id: string;
+  phase: 'stopped' | 'downloading' | 'tunnel' | 'access' | 'testing' | 'running' | 'error';
+  step: 'target' | 'source' | 'punch' | 'verify' | 'done';
+  active: boolean;
+  error: string | null;
+  hostname: string | null;
+  source_name: string;
+  target_name: string;
+  source_ready: boolean;
+  target_ready: boolean;
+  source_command: string;
+  target_command: string;
+  source_download: HoleDownloadView;
+  target_download: HoleDownloadView;
+  logs: string[];
+}
+
 export interface PortMappingView {
   id: string;
   name: string;
+  mode: MappingMode;
   source: DeviceView;
   bind_addr: string;
   bind_port: number;
@@ -27,6 +57,7 @@ export interface PortMappingView {
   error: string | null;
   active_streams: number;
   orphan: boolean;
+  hole?: CloudflaredHoleView;
 }
 
 export interface DeviceCatalog {
@@ -48,6 +79,7 @@ export interface PortMappingState {
 
 export interface PortMappingInput {
   name?: string;
+  mode?: MappingMode;
   source: DeviceRef;
   bind_addr: string;
   bind_port: number;
@@ -114,4 +146,13 @@ export const portMappingApi = {
       method: 'POST',
       body: JSON.stringify({ enabled }),
     }),
+  hole: (id: string) =>
+    request<{ hole: CloudflaredHoleView }>(`/api/port-mappings/${id}/hole`),
+  downloadHole: (id: string, side: 'target' | 'source', command: string) =>
+    request<{ hole: CloudflaredHoleView }>(`/api/port-mappings/${id}/hole/download/${side}`, {
+      method: 'POST',
+      body: JSON.stringify({ command }),
+    }),
+  stopHole: (id: string) =>
+    request<{ ok: boolean }>(`/api/port-mappings/${id}/hole/stop`, { method: 'POST' }),
 };
